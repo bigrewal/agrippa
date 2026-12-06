@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import { updateActivity, finishActivity } from '../../src/features/agents/timeline.ts';
+
+let messages = [{ id: 'request', role: 'user', text: 'Question' }];
+const apply = event => { messages = updateActivity(messages, 'request', event); };
+apply({ type: 'thinking_delta', itemId: 'reason', kind: 'content', index: 0, text: 'First thought' });
+apply({ type: 'tool', itemId: 'file', tool: 'read_repository_file', detail: 'README.md', status: 'running' });
+apply({ type: 'thinking_delta', itemId: 'reason2', kind: 'summary', index: 0, text: 'Next thought' });
+apply({ type: 'tool', itemId: 'file', tool: 'read_repository_file', detail: 'README.md', status: 'completed' });
+apply({ type: 'thinking_done', itemId: 'reason', summary: ['Summary'], content: ['First thought'] });
+assert.deepEqual(messages[1].entries.map(entry => entry.id), ['reason', 'file', 'reason2']);
+assert.equal(messages[1].entries[0].text, 'Summary');
+assert.equal(messages[1].entries[1].status, 'completed');
+messages.push({ id: 'reply', role: 'agent', text: 'An intermediate reply' });
+apply({ type: 'tool', itemId: 'other', tool: 'list_repository_files', detail: '', status: 'running' });
+assert.equal(messages[2].role, 'agent');
+assert.equal(messages[3].role, 'activity');
+messages = finishActivity(messages, 'request');
+assert(messages[1].finished && messages[3].finished);
+assert.equal(messages[3].entries[0].status, 'unfinished');
+assert.equal(messages[1].entries[1].status, 'completed');
+console.log('Passed: ordered reasoning and tool activity, completion, interleaved replies, and unfinished calls.');
