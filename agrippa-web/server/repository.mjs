@@ -23,9 +23,9 @@ export const repositoryTools = [
   },
 ];
 
-export async function openRepository(cwd) {
+export async function openRepository(cwd, pinnedRevision = 'HEAD') {
   const git = async (args, options = {}) => (await exec('git', args, { cwd, ...options })).stdout;
-  const revision = (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+  const revision = (await git(['rev-parse', '--verify', `${pinnedRevision}^{commit}`])).trim();
   const tree = await git(['ls-tree', '-r', '-z', revision], { maxBuffer: 8_000_000 });
   const files = new Map();
   for (const entry of tree.split('\0')) {

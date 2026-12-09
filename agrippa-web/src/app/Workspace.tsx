@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useNavigate, useParams } from 'react-router';
@@ -31,9 +31,35 @@ export function Workspace() {
   const [sidebar, setSidebar] = useState(false);
   const [search, setSearch] = useState(false);
   const [text, setText] = useState('');
+  const [chatMenu, setChatMenu] = useState<string | null>(null);
+  const [chatDialog, setChatDialog] = useState<{ action: 'rename' | 'delete'; id: string; title: string } | null>(null);
+  const [chatName, setChatName] = useState('');
+  const [chatError, setChatError] = useState('');
+  const [chatSaving, setChatSaving] = useState(false);
   const session = useAgentSession();
   const { agent, messages, running } = session;
   const page = section && Object.hasOwn(pages, section) ? pages[section] : undefined;
+
+  useEffect(() => {
+    if (!chatMenu) return;
+    function dismiss(event: PointerEvent) { if (!(event.target as Element).closest('.chat-actions')) setChatMenu(null); }
+    function escape(event: globalThis.KeyboardEvent) { if (event.key === 'Escape') setChatMenu(null); }
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('keydown', escape);
+    return () => { document.removeEventListener('pointerdown', dismiss); document.removeEventListener('keydown', escape); };
+  }, [chatMenu]);
+
+  async function updateChat() {
+    if (!chatDialog || chatSaving) return;
+    setChatSaving(true);
+    setChatError('');
+    try {
+      if (chatDialog.action === 'rename') await session.renameChat(chatDialog.id, chatName);
+      else await session.deleteChat(chatDialog.id);
+      setChatDialog(null);
+    } catch (cause) { setChatError(cause instanceof Error ? cause.message : 'Could not update this chat.'); }
+    finally { setChatSaving(false); }
+  }
 
   function visit(path: string, newChat = false) {
     if (newChat) {
@@ -44,20 +70,24 @@ export function Workspace() {
     navigate(path);
   }
 
-  function send() {
+  async function send() {
     const prompt = text.trim();
-    if (!prompt || !session.model || running) return;
+    if (!prompt || !session.model) return;
+    if (running) {
+      if (await session.steer(prompt)) setText(current => current.trim() === prompt ? '' : current);
+      return;
+    }
     setText('');
     void session.send(prompt);
   }
 
   const composer = (
     <Composer
-      text={text} onTextChange={setText} onSend={send}
+      text={text} onTextChange={setText} onSend={() => void send()}
       onStop={() => void session.stop()}
       model={session.model} models={agent?.models ?? []} onModelChange={session.chooseModel}
-      modelLocked={messages.length > 0} effort={session.effort} onEffortChange={session.setEffort}
-      running={running} stopping={session.stopping}
+      homeModelId={session.homeModelId} effort={session.effort} onEffortChange={session.setEffort}
+      running={running} stopping={session.stopping} steering={session.steering}
     />
   );
 
@@ -69,7 +99,15 @@ export function Workspace() {
       </div></div>
       <nav className="nav" aria-label="Main navigation">{navigation.map(item => <button key={item.path} className={(section ? `/${section}` : '/') === item.path ? 'active' : ''} disabled={item.path === '/' && running} onClick={() => visit(item.path, item.path === '/')}><Icon name={item.icon} />{item.label}</button>)}</nav>
       <div className="section-label">Projects</div><div className="empty-side">{agent ? agent.repository : 'No repository connected'}</div>
-      <div className="section-label">Recent</div>{messages.length ? <button className="session" onClick={() => visit('/')}><i className="session-dot" /><span>{messages[0].text.slice(0, 38)}</span></button> : <div className="empty-side">No recent sessions</div>}
+      <div className="section-label">Recent</div>{session.recent.length ? session.recent.map(chat => <div className="chat-row" key={chat.id}>
+        <button className={`session ${session.selectedId === chat.id ? 'active' : ''}`} disabled={running} onClick={() => { void session.openChat(chat.id); visit('/'); }}><i className="session-dot" /><span>{chat.title}</span></button>
+        <div className="chat-actions"><button className="chat-menu-trigger" aria-label={`Actions for ${chat.title}`} aria-expanded={chatMenu === chat.id} disabled={running} onClick={() => setChatMenu(chatMenu === chat.id ? null : chat.id)}>⋯</button>
+          {chatMenu === chat.id && <div className="chat-menu" role="menu">
+            <button role="menuitem" onClick={() => { setChatMenu(null); setChatName(chat.title); setChatError(''); setChatDialog({ action: 'rename', id: chat.id, title: chat.title }); }}>Rename</button>
+            <button role="menuitem" className="chat-delete" onClick={() => { setChatMenu(null); setChatError(''); setChatDialog({ action: 'delete', id: chat.id, title: chat.title }); }}>Delete</button>
+          </div>}
+        </div>
+      </div>) : <div className="empty-side">No recent sessions</div>}
       <div className="bottom"><button className="profile" onClick={() => visit('/customize')}><span className="avatar">A</span>Agrippa workspace</button></div>
     </aside>
     <main className="main">
@@ -118,6 +156,11 @@ export function Workspace() {
       )}
     </main>
     {search && <div className="scrim" onClick={() => setSearch(false)}><div className="dialog" role="dialog" aria-label="Search sessions" onClick={event => event.stopPropagation()}><input autoFocus placeholder="Search sessions" aria-label="Search sessions" /><p>Search will be available when session history is connected.</p><button onClick={() => setSearch(false)}>Close</button></div></div>}
+    {chatDialog && <div className="scrim" onClick={() => { if (!chatSaving) setChatDialog(null); }}><div className="dialog chat-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-dialog-title" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape' && !chatSaving) setChatDialog(null); }}>
+      <h2 id="chat-dialog-title">{chatDialog.action === 'rename' ? 'Rename chat' : 'Delete chat?'}</h2>
+      {chatDialog.action === 'rename' ? <form onSubmit={event => { event.preventDefault(); void updateChat(); }}><input autoFocus aria-label="Chat name" value={chatName} maxLength={120} onChange={event => setChatName(event.target.value)} /><div className="chat-dialog-actions"><button type="button" disabled={chatSaving} onClick={() => setChatDialog(null)}>Cancel</button><button className="primary-action" disabled={chatSaving || !chatName.trim()} type="submit">Save</button></div></form> : <><p>Delete “{chatDialog.title}” and its saved conversation? This cannot be undone.</p><div className="chat-dialog-actions"><button autoFocus disabled={chatSaving} onClick={() => setChatDialog(null)}>Cancel</button><button className="delete-action" disabled={chatSaving} onClick={() => void updateChat()}>Delete chat</button></div></>}
+      {chatError && <p role="alert">{chatError}</p>}
+    </div></div>}
   </div>;
 }
 

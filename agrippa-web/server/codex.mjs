@@ -6,8 +6,11 @@ export class CodexConnection {
   #pending = new Map();
   #id = 0;
   #closed = false;
+  #exit;
+  #resolveExit;
 
   constructor({ binary, cwd, codexHome, environment, onEvent, onToolCall, onClose }) {
+    this.#exit = new Promise(resolve => { this.#resolveExit = resolve; });
     this.#child = spawn(binary, ['app-server', '--stdio'], {
       cwd,
       env: { ...environment, CODEX_HOME: codexHome },
@@ -21,11 +24,11 @@ export class CodexConnection {
         reject(new Error('Codex app server disconnected.'));
       }
       this.#pending.clear();
-      onClose();
+      try { onClose(); } finally { this.#resolveExit(); }
     };
-    this.#child.once('error', close);
+    this.#child.once('error', () => this.#child.kill());
     this.#child.once('close', close);
-    this.#child.stdin.on('error', close);
+    this.#child.stdin.on('error', () => this.#child.kill());
     createInterface({ input: this.#child.stdout }).on('line', line => {
       let message;
       try { message = JSON.parse(line); } catch { return; }
@@ -81,5 +84,10 @@ export class CodexConnection {
 
   stop() {
     this.#child.kill();
+  }
+
+  async stopAndWait() {
+    this.stop();
+    await this.#exit;
   }
 }

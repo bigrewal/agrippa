@@ -10,11 +10,12 @@ interface ComposerProps {
   model?: AgentModel;
   models: AgentModel[];
   onModelChange: (id: string) => void;
-  modelLocked: boolean;
+  homeModelId: string;
   effort: string;
   onEffortChange: (effort: string) => void;
   running: boolean;
   stopping: boolean;
+  steering: boolean;
 }
 
 function effortLabel(effort: string) {
@@ -23,13 +24,14 @@ function effortLabel(effort: string) {
 }
 
 export function Composer({
-  text, onTextChange, onSend, onStop, model, models, onModelChange, modelLocked,
-  effort, onEffortChange, running, stopping,
+  text, onTextChange, onSend, onStop, model, models, onModelChange, homeModelId,
+  effort, onEffortChange, running, stopping, steering,
 }: ComposerProps) {
   const [open, setOpen] = useState(false);
   const [showEfforts, setShowEfforts] = useState(false);
   const pickerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const available = (choice: AgentModel) => !homeModelId || (choice.switchableFrom?.includes(homeModelId) ?? choice.id === homeModelId);
 
   useEffect(() => {
     if (!open) return;
@@ -65,7 +67,7 @@ export function Composer({
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      if (!running && model && text.trim()) onSend();
+      if (model && text.trim() && !steering && !stopping) onSend();
     }
   }
 
@@ -74,7 +76,7 @@ export function Composer({
       <textarea
         id="prompt"
         aria-label="Message Agrippa"
-        placeholder="Ask about your repository"
+        placeholder={running ? 'Send guidance to the agent…' : 'Ask about your repository'}
         maxLength={8000}
         value={text}
         onChange={event => onTextChange(event.target.value)}
@@ -118,13 +120,13 @@ export function Composer({
                     <>
                       <div role="group" aria-label="Available models">
                         {models.map(choice => (
-                          <button key={choice.id} className="picker-option" disabled={modelLocked && choice.id !== model.id} aria-pressed={choice.id === model.id} onClick={() => { onModelChange(choice.id); setShowEfforts(false); }}>
+                          <button key={choice.id} className="picker-option" disabled={!available(choice)} aria-pressed={choice.id === model.id} onClick={() => { onModelChange(choice.id); setShowEfforts(false); }}>
                             <span className="picker-check">{choice.id === model.id ? '✓' : ''}</span>
                             <span>{choice.label}<small>{choice.provider}</small></span>
                           </button>
                         ))}
                       </div>
-                      {modelLocked && <p className="picker-note">Start a new chat to change models.</p>}
+                      {homeModelId && models.some(choice => !available(choice)) && <p className="picker-note">Some models require a new chat.</p>}
                       {model.efforts.length > 0 && (
                         <button data-thinking className="picker-thinking" aria-label="Thinking level" onClick={() => setShowEfforts(true)}>
                           <span>Thinking level<small>{effort ? effortLabel(effort) : `Default · ${effortLabel(model.defaultEffort || '')}`}</small></span><span aria-hidden="true">›</span>
@@ -137,7 +139,10 @@ export function Composer({
             </div>
           )}
           {running ? (
-            <button className="send" aria-label="Stop run" disabled={stopping} onClick={onStop}>■</button>
+            <>
+              {text.trim() && <button className="send" aria-label="Send guidance" disabled={steering || stopping} onClick={onSend}><Icon name="arrow" /></button>}
+              <button className="send stop-run" aria-label="Stop run" disabled={stopping} onClick={onStop}>■</button>
+            </>
           ) : (
             <button className="send" aria-label="Send message" disabled={!model || !text.trim()} onClick={onSend}>
               <Icon name="arrow" />
