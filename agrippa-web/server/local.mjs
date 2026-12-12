@@ -1,12 +1,14 @@
 import { createServer } from 'node:http';
 import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import { join, resolve, basename } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join, resolve, basename, dirname } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { CodexConnection } from './codex.mjs';
 import { loadProviders } from './provider.mjs';
 import { openRepository, repositoryTools } from './repository.mjs';
 import { SessionStore } from './session-store.mjs';
+import { applyWorkspaceDiff, createCodingWorkspace, diffVersion, repositoryRoot, workspaceDiff } from './coding-workspace.mjs';
 const env = process.env;
 const repository = resolve(env.AGRIPPA_REPO_DIR || '.');
 const binary = env.AGRIPPA_CODEX_BIN;
@@ -20,9 +22,13 @@ const store = new SessionStore(join(dataRoot, 'chats'));
 const workspace = join(dataRoot, 'workspace');
 const sessions = new Map();
 const deleting = new Set();
+const creating = new Set();
+const applying = new Set();
+const editing = new Set();
 const MAX_SESSIONS = 12;
 const IDLE_MS = 30 * 60_000;
 const TURN_MS = 3 * 60_000;
+const CODING_TURN_MS = 15 * 60_000;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 let snapshot;
@@ -41,26 +47,27 @@ function choiceId(provider, model) {
   return `${provider.id}:${model}`;
 }
 
-async function prepareCodexHome(provider, model, configuredProviders = [provider], persistentHome) {
+async function prepareCodexHome(provider, model, configuredProviders = [provider], persistentHome, coding = false, cwd) {
   const codexHome = persistentHome || await mkdtemp(join(root, 'session-'));
   await mkdir(codexHome, { recursive: true, mode: 0o700 });
   const modelProvider = provider.id;
+  const toolRoots = process.platform === 'darwin' ? ['/Library/Developer/CommandLineTools', '/opt/homebrew', '/usr/local'].filter(existsSync).map(path => `${JSON.stringify(path)} = "read"`).join('\n') : '';
+  const permissions = coding ? `default_permissions = "agrippa-code"\n[permissions.agrippa-code.filesystem]\n":minimal" = "read"\n":workspace_roots" = "write"\n${toolRoots}` : `default_permissions = "agrippa-read"\n[permissions.agrippa-read.filesystem]\n":minimal" = "read"\n${JSON.stringify(workspace)} = "read"`;
   await writeFile(join(codexHome, 'config.toml'), `
 model = ${JSON.stringify(model)}
 model_provider = ${JSON.stringify(modelProvider)}
-approval_policy = "never"
-default_permissions = "agrippa-read"
+approval_policy = "on-request"
 web_search = "disabled"
 
-[permissions.agrippa-read.filesystem]
-":minimal" = "read"
-${JSON.stringify(workspace)} = "read"
+${permissions}
 
 [shell_environment_policy]
 inherit = "none"
+${coding ? `\n[shell_environment_policy.set]\nTMPDIR = ${JSON.stringify(join(cwd, `.agrippa-tmp-${basename(dirname(cwd))}`))}\n` : ''}
 
 [features]
-shell_tool = false
+default_mode_request_user_input = true
+shell_tool = ${coding}
 view_image = false
 multi_agent_v2 = false
 apps = false
@@ -114,7 +121,15 @@ async function loadCatalog(provider) {
 async function startSession(session, id) {
   const { provider, model } = choices.get(session.homeModelId);
   const modelProvider = provider.id;
-  const codexHome = await prepareCodexHome(provider, model, providers, join(store.dir(id), 'codex'));
+  const coding = session.metadata.mode === 'code';
+  const cwd = coding ? join(store.dir(id), 'workspace') : workspace;
+  if (coding && !session.metadata.baseline) {
+    session.metadata.baseline = await createCodingWorkspace(session.metadata.repositoryPath, cwd, store.dir(id), session.metadata.revision, `.agrippa-tmp-${id}`);
+    store.save(session.metadata);
+  } else if (coding) {
+    try { await access(join(cwd, '.git')); } catch { throw new Error('This coding workspace is missing. Its changes cannot be recovered automatically.'); }
+  }
+  const codexHome = await prepareCodexHome(provider, model, providers, join(store.dir(id), 'codex'), coding, cwd);
   const environment = { ...provider.environment };
   for (const configured of providers) {
     for (const key of ['XAI_API_KEY', 'ANTHROPIC_API_KEY']) {
@@ -122,8 +137,9 @@ async function startSession(session, id) {
     }
   }
   session.connection = new CodexConnection({
-    binary, cwd: workspace, codexHome, environment,
+    binary, cwd, codexHome, environment,
     onEvent: (method, params) => handleEvent(session, method, params),
+    onServerRequest: (rpcId, method, params) => handleServerRequest(session, rpcId, method, params),
     onToolCall: ({ threadId, turnId, tool, arguments: args }) => {
       const run = session.run;
       if (!run || run.cancelled || session.threadId !== threadId || run.turnId !== turnId) {
@@ -140,11 +156,13 @@ async function startSession(session, id) {
     },
   });
   await session.connection.initialize();
-  const instructions = 'Answer questions about the configured Git snapshot. Use the repository tools to list and read files and cite paths. Keep workspace actions read-only.';
+  const instructions = coding
+    ? 'Work in the isolated repository workspace. Inspect files, implement the user’s request, and run appropriate checks. Do not commit, push, or modify the original repository. Explain your changes and test results.'
+    : 'Answer questions about the configured Git snapshot. Use the repository tools to list and read files and cite paths. Keep workspace actions read-only.';
   const result = session.threadId
-    ? await session.connection.request('thread/resume', { threadId: session.threadId, cwd: workspace, modelProvider, model, developerInstructions: instructions, excludeTurns: true })
-    : await session.connection.request('thread/start', { cwd: workspace, modelProvider, model, ephemeral: false,
-      dynamicTools: repositoryTools, environments: [], developerInstructions: instructions });
+    ? await session.connection.request('thread/resume', { threadId: session.threadId, cwd, modelProvider, model, approvalPolicy: 'on-request', developerInstructions: instructions, excludeTurns: true, ...(coding ? { environments: [{ environmentId: 'local', cwd }] } : {}) })
+    : await session.connection.request('thread/start', { cwd, modelProvider, model, approvalPolicy: 'on-request', ephemeral: false,
+      ...(coding ? { environments: [{ environmentId: 'local', cwd }] } : { dynamicTools: repositoryTools, environments: [] }), developerInstructions: instructions });
   if (result.modelProvider !== modelProvider || result.model !== model) {
     throw new Error('The Codex worker did not select the configured provider and model.');
   }
@@ -156,6 +174,11 @@ async function startSession(session, id) {
 function handleEvent(session, method, params) {
   const run = session.run;
   if (!run || params?.threadId !== session.threadId) return;
+  if (method === 'serverRequest/resolved') {
+    const pending = [...run.interactions.values()].find(item => item.rpcId === params.requestId);
+    if (pending) { run.interactions.delete(pending.id); pending.resolve(undefined); run.emit({ type: 'interaction_resolved', interactionId: pending.id, outcome: 'expired' }); }
+    return;
+  }
   const turnId = params.turnId ?? params.turn?.id;
   if (run.turnId && run.turnId !== turnId) return;
   if (method === 'turn/started') {
@@ -165,6 +188,19 @@ function handleEvent(session, method, params) {
   } else if ((method === 'item/started' || method === 'item/completed') && params.item?.type === 'userMessage') {
     const pending = run.steers.get(params.item.clientId);
     if (pending && !pending.emitted) { pending.emitted = true; run.emit({ type: 'steer', itemId: params.item.clientId, text: pending.text }); }
+  } else if ((method === 'item/started' || method === 'item/completed') && ['commandExecution', 'fileChange'].includes(params.item?.type)) {
+    const item = params.item;
+    const command = item.type === 'commandExecution';
+    const output = command && typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput.slice(0, 65_536) : undefined;
+    run.emit({ type: 'tool', itemId: item.id, tool: command ? 'command' : 'file_change',
+      detail: command ? item.command : (item.changes ?? []).map(change => change.path).join(', '),
+      status: method === 'item/started' ? 'running' : item.status === 'completed' && (!command || item.exitCode == null || item.exitCode === 0) ? 'completed' : 'failed',
+      ...(command && item.exitCode != null ? { exitCode: item.exitCode } : {}),
+      ...(output !== undefined ? { output } : {}) });
+  } else if (method === 'item/commandExecution/outputDelta') {
+    const used = run.outputBytes.get(params.itemId) ?? 0;
+    const delta = params.delta.slice(0, Math.max(0, 65_536 - used));
+    if (delta) { run.outputBytes.set(params.itemId, used + delta.length); run.emit({ type: 'tool_output', itemId: params.itemId, text: delta }); }
   } else if ((method === 'item/started' || method === 'item/completed') && params.item?.type === 'dynamicToolCall') {
     const item = params.item;
     const detail = item.tool === 'read_repository_file' ? item.arguments?.path : item.arguments?.prefix;
@@ -191,6 +227,27 @@ function handleEvent(session, method, params) {
   }
 }
 
+function handleServerRequest(session, rpcId, method, params) {
+  const run = session.run;
+  if (!run || run.cancelled || params?.threadId !== session.threadId || (run.turnId && params?.turnId !== run.turnId)) throw new Error('No matching active turn.');
+  const kinds = { 'item/commandExecution/requestApproval': 'command', 'item/fileChange/requestApproval': 'file', 'item/tool/requestUserInput': 'question' };
+  const kind = kinds[method];
+  if (!kind) throw new Error('This request type is not supported by Agrippa.');
+  if (run.interactions.size >= 10) throw new Error('Too many pending requests.');
+  const id = randomUUID();
+  const interaction = { id, kind, itemId: params.itemId,
+    ...(kind === 'question' ? { questions: params.questions, isBlocking: params.isBlocking !== false } : {
+      reason: params.reason, command: params.command, cwd: params.cwd, grantRoot: params.grantRoot,
+      networkApprovalContext: params.networkApprovalContext, additionalPermissions: params.additionalPermissions,
+      decisions: Array.isArray(params.availableDecisions) ? params.availableDecisions.filter(value => ['accept', 'decline', 'cancel'].includes(value)) : ['accept', 'decline', 'cancel'],
+    }) };
+  if (kind === 'question' && (!Array.isArray(params.questions) || !params.questions.length)) throw new Error('The question request is invalid.');
+  return new Promise((resolve, reject) => {
+    run.interactions.set(id, { id, rpcId, kind, interaction, resolve, reject });
+    run.emit({ type: 'interaction', interaction });
+  });
+}
+
 async function interrupt(session, run) {
   if (!run.cancelled || !run.turnId || run.interrupting || session.run !== run) return;
   run.interrupting = true;
@@ -210,6 +267,8 @@ function streamTurn(response, id, session, prompt, requestId, effort, choice, mo
     requestId,
     toolCalls: 0,
     steers: new Map(),
+    interactions: new Map(),
+    outputBytes: new Map(),
     emit(event) {
       store.append(id, { requestId, event });
       if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify(event) + '\n');
@@ -217,6 +276,11 @@ function streamTurn(response, id, session, prompt, requestId, effort, choice, mo
     finish(status, message) {
       if (session.run !== run) return;
       clearTimeout(timeout);
+      for (const pending of run.interactions.values()) {
+        run.emit({ type: 'interaction_resolved', interactionId: pending.id, outcome: 'expired' });
+        pending.reject(new Error('The turn has ended.'));
+      }
+      run.interactions.clear();
       run.emit({ type: 'done', status, message });
       session.metadata.activeRunId = null;
       session.metadata.updatedAt = new Date().toISOString();
@@ -228,19 +292,17 @@ function streamTurn(response, id, session, prompt, requestId, effort, choice, mo
   };
   session.run = run;
   const timeout = setTimeout(() => {
-    run.finish('failed', 'The agent timed out. Start a new chat to try again.');
+    run.finish('failed', 'The agent timed out. You can continue this chat.');
     if (sessions.get(id) === session) sessions.delete(id);
     session.connection?.stop();
-  }, TURN_MS);
-  response.on('close', () => {
-    if (session.run !== run) return;
-    run.cancelled = true;
-    void interrupt(session, run);
-  });
+  }, session.metadata.mode === 'code' ? CODING_TURN_MS : TURN_MS);
   run.emit({ type: 'status', message: 'Starting Codex…' });
   void (async () => {
     try {
-      if (!session.connection) await startSession(session, id);
+      if (!session.connection) {
+        if (session.metadata.mode === 'code' && !session.metadata.baseline) run.emit({ type: 'status', message: 'Preparing the isolated workspace…' });
+        await startSession(session, id);
+      }
       if (session.run !== run || run.cancelled) {
         run.finish('interrupted');
         return;
@@ -248,6 +310,9 @@ function streamTurn(response, id, session, prompt, requestId, effort, choice, mo
       const result = await session.connection.request('turn/start', {
         threadId: session.threadId,
         model: choice.model,
+        ...(session.metadata.mode === 'code'
+          ? { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } }
+          : { approvalPolicy: 'on-request', permissions: session.metadata.mode === 'code' ? 'agrippa-code' : 'agrippa-read' }),
         ...(effort ? { effort } : {}),
         input: [{ type: 'text', text: prompt, text_elements: [] }],
       });
@@ -308,19 +373,40 @@ const server = createServer(async (request, response) => {
       .filter(([, choice]) => choice.provider === enabledProvider)
       .map(([id, { provider, ...choice }]) => ({ id, ...choice, provider: provider.label,
         switchableFrom: [...choices.entries()].filter(([, home]) => canRoute(home, { provider, ...choice })).map(([homeId]) => homeId) })));
-    return json(response, 200, { repository: basename(repository), revision: snapshot.revision, defaultModelId, models });
+    return json(response, 200, { repository: basename(repository), repositoryPath: repository, revision: snapshot.revision, defaultModelId, models });
   }
   if (request.method === 'GET' && request.url === '/api/agent/sessions') {
     const chats = store.list().map(chat => sessions.get(chat.id)?.run ? chat : store.recover(chat));
-    return json(response, 200, { sessions: chats.map(({ id, title, updatedAt, modelId, homeModelId, effort }) => ({ id, title, updatedAt, modelId, homeModelId, effort })) });
+    return json(response, 200, { sessions: chats.map(({ id, title, updatedAt, modelId, homeModelId, effort, mode, repositoryPath }) => ({ id, title, updatedAt, modelId, homeModelId, effort, mode: mode || 'ask', repositoryPath })) });
   }
-  const match = /^\/api\/agent\/sessions\/([^/]+)(?:\/(turns|interrupt|steer|settings))?$/.exec(request.url || '');
+  if (request.method === 'POST' && request.url === '/api/agent/repositories/validate') {
+    const data = await body(request);
+    try {
+      const path = await repositoryRoot(data?.path);
+      await openRepository(path);
+      return json(response, 200, { path });
+    } catch (error) { return json(response, 400, { error: error.message }); }
+  }
+  const match = /^\/api\/agent\/sessions\/([^/]+)(?:\/(turns|interrupt|steer|settings|diff|patch|apply|respond))?$/.exec(request.url || '');
   if (!match || !uuid.test(match[1])) {
     return json(response, 404, { error: 'Unknown agent endpoint.' });
   }
   const [, id, operation] = match;
   if (deleting.has(id)) return json(response, 409, { error: 'This chat is being deleted.' });
+  if (applying.has(id)) return json(response, 409, { error: 'Changes are being applied. Please wait.' });
+  if (editing.has(id)) return json(response, 409, { error: 'This chat is being edited. Please wait.' });
   let session = sessions.get(id);
+  if (request.method === 'GET' && (operation === 'diff' || operation === 'patch')) {
+    const metadata = store.get(id);
+    if (!metadata) return json(response, 404, { error: 'Chat not found.' });
+    if (metadata.mode !== 'code' || !metadata.baseline) return json(response, 409, { error: 'This chat has no coding workspace yet.' });
+    try {
+      const diff = await workspaceDiff(join(store.dir(id), 'workspace'), metadata.baseline);
+      if (operation === 'diff') return json(response, 200, { diff, version: diffVersion(diff) });
+      response.writeHead(200, { 'Content-Type': 'text/x-diff; charset=utf-8', 'Content-Disposition': 'attachment; filename="agrippa-changes.patch"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      return response.end(diff);
+    } catch (error) { return json(response, 500, { error: error.message }); }
+  }
   if (request.method === 'GET' && !operation) {
     let metadata = store.get(id);
     if (!metadata) return json(response, 404, { error: 'Chat not found.' });
@@ -375,8 +461,52 @@ const server = createServer(async (request, response) => {
   let data;
   try { data = await body(request); } catch { return; }
   if (deleting.has(id)) return json(response, 409, { error: 'This chat is being deleted.' });
+  if (applying.has(id)) return json(response, 409, { error: 'Changes are being applied. Please wait.' });
+  if (editing.has(id)) return json(response, 409, { error: 'This chat is being edited. Please wait.' });
+  if (operation === 'apply') {
+    const metadata = store.get(id);
+    if (!metadata) return json(response, 404, { error: 'Chat not found.' });
+    if (metadata.mode !== 'code' || !metadata.baseline) return json(response, 409, { error: 'This chat has no coding workspace yet.' });
+    if (sessions.get(id)?.run || sessions.get(id)?.pendingSteers || creating.has(id)) return json(response, 409, { error: 'Wait for the current run to finish before applying changes.' });
+    if (typeof data?.version !== 'string' || !/^[0-9a-f]{64}$/.test(data.version)) return json(response, 400, { error: 'Review the changes before applying them.' });
+    applying.add(id);
+    try {
+      metadata.baseline = await applyWorkspaceDiff(metadata.repositoryPath, join(store.dir(id), 'workspace'), metadata.baseline, data.version);
+      store.save(metadata);
+      if (session) session.metadata = metadata;
+      return json(response, 200, { ok: true });
+    } catch (error) { return json(response, 409, { error: error.message }); }
+    finally { applying.delete(id); }
+  }
   if (typeof data?.requestId !== 'string' || !uuid.test(data.requestId)) return json(response, 400, { error: 'Invalid run identifier.' });
   session = sessions.get(id);
+  if (operation === 'respond') {
+    const run = session?.run;
+    const pending = run?.interactions.get(data.interactionId);
+    if (!run || run.requestId !== data.requestId || run.cancelled || !pending) return json(response, 409, { error: 'This request is no longer active.' });
+    let result, summary;
+    if (pending.kind === 'question') {
+      if (!data.answers || typeof data.answers !== 'object' || Array.isArray(data.answers)) return json(response, 400, { error: 'Provide answers to the questions.' });
+      const answers = Object.create(null);
+      summary = [];
+      for (const question of pending.interaction.questions) {
+        const answer = Object.hasOwn(data.answers, question.id) ? data.answers[question.id] : undefined;
+        if (answer === undefined) continue;
+        if (typeof answer !== 'string' || !answer.trim() || answer.length > 8000) return json(response, 400, { error: 'An answer is invalid.' });
+        answers[question.id] = { answers: [answer.trim()] };
+        summary.push({ question: question.question, answer: question.isSecret ? 'Hidden' : answer.trim() });
+      }
+      if (Object.keys(data.answers).some(key => !pending.interaction.questions.some(q => q.id === key))) return json(response, 400, { error: 'Unknown question.' });
+      result = { answers };
+    } else {
+      if (!pending.interaction.decisions.includes(data.decision)) return json(response, 400, { error: 'That decision is not available.' });
+      result = { decision: data.decision };
+    }
+    run.interactions.delete(pending.id);
+    run.emit({ type: 'interaction_resolved', interactionId: pending.id, outcome: pending.kind === 'question' ? 'answered' : data.decision, ...(summary ? { summary } : {}) });
+    pending.resolve(result);
+    return json(response, 200, { ok: true });
+  }
   if (operation === 'interrupt') {
     if (session?.run?.requestId !== data.requestId) return json(response, 404, { error: 'The run is no longer active.' });
     session.run.cancelled = true;
@@ -409,6 +539,7 @@ const server = createServer(async (request, response) => {
     return json(response, 400, { error: 'Enter a prompt of 1 to 8,000 characters.' });
   }
   if (session?.run || session?.pendingSteers) return json(response, 409, { error: 'This session already has an active turn.' });
+  if (data.editOf !== undefined && (typeof data.editOf !== 'string' || !uuid.test(data.editOf) || !store.get(id))) return json(response, 400, { error: 'This message cannot be edited.' });
   const modelId = data.modelId ?? session?.modelId ?? defaultModelId;
   const choice = choices.get(modelId);
   if (!choice) return json(response, 400, { error: 'Choose a model enabled on the local gateway.' });
@@ -420,6 +551,9 @@ const server = createServer(async (request, response) => {
     return json(response, 400, { error: 'This model does not support the selected reasoning effort.' });
   }
   if (!session) {
+    if (creating.has(id)) return json(response, 409, { error: 'This chat is already starting.' });
+    creating.add(id);
+    try {
     if (sessions.size >= MAX_SESSIONS) return json(response, 429, { error: 'The local agent has reached its session limit.' });
     let metadata = store.get(id);
     if (metadata) {
@@ -428,25 +562,65 @@ const server = createServer(async (request, response) => {
       const home = choices.get(metadata.homeModelId);
       if (!home || !canRoute(home, choice)) return json(response, 409, { error: 'This saved chat cannot use that model with the current provider configuration.' });
       let pinned;
-      try { pinned = await openRepository(repository, metadata.revision); }
+      try { if (metadata.mode !== 'code') pinned = await openRepository(repository, metadata.revision); }
       catch { return json(response, 409, { error: 'The repository revision for this chat is no longer available.' }); }
       session = { modelId: metadata.modelId, homeModelId: metadata.homeModelId, threadId: metadata.threadId, metadata, snapshot: pinned, run: null, touched: Date.now() };
     } else {
       if (data.followup) return json(response, 410, { error: 'This chat was not found.' });
+      const mode = data.mode ?? 'ask';
+      if (mode !== 'ask' && mode !== 'code') return json(response, 400, { error: 'Choose Ask or Code mode.' });
+      let selectedRepository = repository;
+      let revision = snapshot.revision;
+      if (mode === 'code') {
+        try {
+          selectedRepository = await repositoryRoot(data.repositoryPath || repository);
+          revision = (await openRepository(selectedRepository)).revision;
+        } catch (error) { return json(response, 400, { error: error.message }); }
+      }
       const now = new Date().toISOString();
       metadata = { id, title: data.prompt.trim().slice(0, 80), createdAt: now, updatedAt: now,
-        modelId, homeModelId: modelId, effort: data.effort ?? null, revision: snapshot.revision, threadId: null, activeRunId: null };
+        modelId, homeModelId: modelId, effort: data.effort ?? null, mode, repositoryPath: selectedRepository, revision, threadId: null, activeRunId: null };
       store.save(metadata);
       session = { modelId, homeModelId: modelId, metadata, snapshot, run: null, touched: Date.now() };
     }
     sessions.set(id, session);
+    } finally { creating.delete(id); }
   }
   const defaultEffort = choice.efforts.includes(choice.defaultEffort) ? choice.defaultEffort : null;
-  session.metadata.activeRunId = data.requestId;
-  session.metadata.effort = effort;
-  session.metadata.updatedAt = new Date().toISOString();
-  store.save(session.metadata);
-  store.append(id, { requestId: data.requestId, prompt: data.prompt.trim(), modelId, effort: effort ?? defaultEffort });
+  if (data.editOf) {
+    editing.add(id);
+    try {
+      const events = store.events(id);
+      const latest = events.findLast(record => record.prompt !== undefined);
+      if (!latest || latest.requestId !== data.editOf || !events.some(record => record.requestId === data.editOf && record.event?.type === 'done' && record.event.status === 'completed')) throw new Error('Only the latest successfully completed turn can be edited.');
+      if (events.some(record => record.requestId === data.requestId)) throw new Error('This request was already submitted.');
+      if (events.some(record => record.requestId === data.editOf && record.event?.type === 'steer')) throw new Error('This turn contains guidance and cannot be edited yet.');
+      if (!session.connection) await startSession(session, id);
+      const history = await session.connection.request('thread/read', { threadId: session.threadId, includeTurns: true });
+      const lastTurn = history.thread?.turns?.at(-1);
+      if (!lastTurn?.id || lastTurn.status === 'inProgress') throw new Error('Codex could not identify the completed turn to edit.');
+      const priorInput = lastTurn.items?.find(item => item.type === 'userMessage')?.content?.filter(part => part.type === 'text').map(part => part.text).join('');
+      if (priorInput !== latest.prompt) throw new Error('The saved message does not match the latest Codex turn. Its history has been left unchanged.');
+      const fork = await session.connection.request('thread/fork', { threadId: session.threadId, beforeTurnId: lastTurn.id, excludeTurns: true });
+      if (!fork.thread?.id || fork.thread.id === session.threadId) throw new Error('Codex could not fork this conversation.');
+      // A prompt record becomes visible only after the atomic metadata update.
+      store.append(id, { requestId: data.requestId, editTransaction: data.requestId, prompt: data.prompt.trim(), modelId, effort: effort ?? defaultEffort });
+      const title = events.filter(record => record.prompt !== undefined).length === 1 && session.metadata.title === latest.prompt.slice(0, 80)
+        ? data.prompt.trim().slice(0, 80) : session.metadata.title;
+      const metadata = { ...session.metadata, title, threadId: fork.thread.id, activeRunId: data.requestId, effort, updatedAt: new Date().toISOString(), edits: [...(session.metadata.edits ?? []), { previousRequestId: data.editOf, requestId: data.requestId }] };
+      store.save(metadata);
+      session.metadata = metadata;
+      session.threadId = fork.thread.id;
+    } catch (error) {
+      return json(response, 409, { error: error.message || 'Could not edit this message.' });
+    } finally { editing.delete(id); }
+  } else {
+    session.metadata.activeRunId = data.requestId;
+    session.metadata.effort = effort;
+    session.metadata.updatedAt = new Date().toISOString();
+    store.save(session.metadata);
+    store.append(id, { requestId: data.requestId, prompt: data.prompt.trim(), modelId, effort: effort ?? defaultEffort });
+  }
   streamTurn(response, id, session, data.prompt.trim(), data.requestId, effort ?? defaultEffort, choice, modelId);
 });
 

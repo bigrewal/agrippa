@@ -11,11 +11,12 @@ export function createBedrockFixture() {
     let body = '';
     for await (const chunk of request) body += chunk;
     const { input, tools, reasoning } = JSON.parse(body);
+    server.emit('fixtureModelInput', input);
     const declarations = [...(tools ?? []), ...input.flatMap(item => item.tools ?? [])];
     const user = input.findLast(item => item.role === 'user');
     const prompt = user?.content.map(part => part.text).join(' ') || '';
     server.emit('fixtureReasoningEffort', prompt, reasoning?.effort);
-    const toolResult = input.slice(input.findLastIndex(item => item.role === 'user') + 1).findLast(item => item.type === 'function_call_output');
+    const toolResult = input.slice(input.findLastIndex(item => item.role === 'user') + 1).findLast(item => item.type === 'function_call_output' || item.type === 'custom_tool_call_output');
     const id = randomUUID();
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const emit = event => response.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -43,7 +44,26 @@ export function createBedrockFixture() {
     const readFile = declarations.flatMap(tool => tool.tools
       ? tool.tools.map(child => ({ ...child, namespace: tool.name }))
       : [tool]).find(tool => tool.name === 'read_repository_file');
-    if (!toolResult && readFile && prompt.includes('read the README')) {
+    const execCommand = declarations.flatMap(tool => tool.tools
+      ? tool.tools.map(child => ({ ...child, namespace: tool.name }))
+      : [tool]).find(tool => tool.name === 'exec_command');
+    const questionTool = declarations.flatMap(tool => tool.tools
+      ? tool.tools.map(child => ({ ...child, namespace: tool.name }))
+      : [tool]).find(tool => tool.name === 'request_user_input');
+    if (!toolResult && questionTool && prompt.includes('interactive question fixture')) {
+      emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'question-fixture', name: questionTool.name, namespace: questionTool.namespace,
+        arguments: JSON.stringify({ questions: [{ id: 'style', header: 'Style', question: 'Which style?', options: [{ label: 'Minimal', description: 'Simple' }, { label: 'Detailed', description: 'More' }] }] }) } });
+    } else if (!toolResult && execCommand && prompt.includes('interactive approval fixture')) {
+      emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'approval-fixture', name: execCommand.name, namespace: execCommand.namespace,
+        arguments: JSON.stringify({ cmd: 'printf APPROVAL_TEST', sandbox_permissions: 'require_escalated', justification: 'Run a harmless approval test' }) } });
+    } else if (!toolResult && execCommand && prompt.includes('sandbox read fixture')) {
+      const quoted = `'${server.probePath.replaceAll("'", "'\\''")}'`;
+      emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'read-outside', name: execCommand.name, namespace: execCommand.namespace,
+        arguments: JSON.stringify({ cmd: `cat ${quoted}` }) } });
+    } else if (!toolResult && execCommand && prompt.includes('native coding fixture')) {
+      emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'edit-fixture', name: execCommand.name, namespace: execCommand.namespace,
+        arguments: JSON.stringify({ cmd: "printf '\\nCODING_FIXTURE_CHANGE\\n' >> README.md; printf 'CODE_TEST_EARLY\\n'; sleep 1; printf 'CODE_TEST_OK\\n'" }) } });
+    } else if (!toolResult && readFile && prompt.includes('read the README')) {
       emit({
         type: 'response.output_item.done',
         item: {
@@ -54,7 +74,7 @@ export function createBedrockFixture() {
     } else {
       const earlierAnswer = input.some(item => item.role === 'assistant'
         && item.content?.some(part => part.text?.includes('fixture says')));
-      const text = prompt.includes('Change direction') ? 'I followed the new direction.' : prompt.includes('follow-up')
+      const text = prompt.includes('sandbox read fixture') ? (/permission denied|not permitted|no such file/i.test(JSON.stringify(toolResult?.output)) ? 'SANDBOX_BLOCKED' : 'SANDBOX_NOT_BLOCKED') : prompt.includes('native coding fixture') ? 'Coding fixture completed.' : prompt.includes('Change direction') ? 'I followed the new direction.' : prompt.includes('follow-up')
         ? (earlierAnswer ? 'Follow-up saw the prior answer.' : 'Missing prior answer.')
         : JSON.stringify(toolResult?.output ?? '').includes('AGRIPPA_FIXTURE_MARKER')
           ? 'The fixture says AGRIPPA_FIXTURE_MARKER in README.md.'

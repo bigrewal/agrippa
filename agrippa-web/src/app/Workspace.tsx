@@ -1,11 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useNavigate, useParams } from 'react-router';
 import { Icon } from '../components/Icon';
 import { Composer } from '../features/agents/Composer';
+import { InteractionCard } from '../features/agents/InteractionCard';
 import { useAgentSession } from '../features/agents/useAgentSession';
-import type { ActivityEntry } from '../features/agents/timeline';
+import { groupTurns, type ActivityEntry, type Message } from '../features/agents/timeline';
+import { applyWorkspaceChanges, getWorkspaceDiff } from '../api/agent';
+import { ChangeReview, ChangesCard } from '../features/agents/ChangeReview';
+import { parseDiff } from '../features/agents/diff';
 
 const navigation = [
   { path: '/', icon: 'chat', label: 'New chat' },
@@ -31,14 +35,68 @@ export function Workspace() {
   const [sidebar, setSidebar] = useState(false);
   const [search, setSearch] = useState(false);
   const [text, setText] = useState('');
+  const [editingMessage, setEditingMessage] = useState<{ id: string; text: string } | null>(null);
+  const editorRef = useRef<HTMLDivElement>(null);
   const [chatMenu, setChatMenu] = useState<string | null>(null);
-  const [chatDialog, setChatDialog] = useState<{ action: 'rename' | 'delete'; id: string; title: string } | null>(null);
+  const [chatDialog, setChatDialog] = useState<{ action: 'rename' | 'delete'; id: string; title: string; mode?: 'ask' | 'code' } | null>(null);
   const [chatName, setChatName] = useState('');
   const [chatError, setChatError] = useState('');
   const [chatSaving, setChatSaving] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [review, setReview] = useState<{ diff: string; version: string } | null>(null);
+  const [reviewError, setReviewError] = useState('');
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [appliedVersion, setAppliedVersion] = useState('');
+  const [confirmApply, setConfirmApply] = useState<string | null>(null);
+  const [focusedPath, setFocusedPath] = useState<string | null>(null);
+  const reviewVersion = useRef(0);
+  const reviewRequest = useRef(0);
   const session = useAgentSession();
   const { agent, messages, running } = session;
   const page = section && Object.hasOwn(pages, section) ? pages[section] : undefined;
+  const files = parseDiff(review?.diff ?? '');
+  const turns = groupTurns(messages);
+
+  useEffect(() => { reviewVersion.current++; reviewRequest.current++; setReview(null); setReviewLoading(false); setReviewError(''); setReviewOpen(false); setAppliedVersion(''); setConfirmApply(null); setFocusedPath(null); }, [session.selectedId]);
+  useEffect(() => { setEditingMessage(null); }, [session.selectedId]);
+  useEffect(() => {
+    if (!editingMessage || running) return;
+    function dismiss(event: PointerEvent) { if (!editorRef.current?.contains(event.target as Node)) setEditingMessage(null); }
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, [editingMessage?.id, running]);
+
+  async function refreshChanges(showLoading = false) {
+    if (!session.selectedId || session.mode !== 'code') return;
+    const version = reviewVersion.current;
+    const request = ++reviewRequest.current;
+    if (showLoading) setReviewLoading(true);
+    try { const result = await getWorkspaceDiff(session.selectedId); if (reviewVersion.current === version && reviewRequest.current === request) { setReview(result); setReviewError(''); } }
+    catch (cause) { if (reviewVersion.current === version && reviewRequest.current === request && !running) setReviewError(cause instanceof Error ? cause.message : 'Could not load changes.'); }
+    finally { if (reviewVersion.current === version && showLoading) setReviewLoading(false); }
+  }
+
+  useEffect(() => {
+    if (!session.selectedId || session.mode !== 'code') return;
+    void refreshChanges();
+    if (!running && !reviewOpen) return;
+    const timer = window.setInterval(() => void refreshChanges(), 2500);
+    return () => window.clearInterval(timer);
+  }, [session.selectedId, session.mode, running, reviewOpen]);
+
+  function openReview(path?: string) {
+    setFocusedPath(path ?? null); setReviewOpen(true); void refreshChanges(true);
+    if (path) window.setTimeout(() => document.getElementById('focused-change')?.scrollIntoView({ block: 'start' }), 100);
+  }
+
+  async function applyChanges() {
+    if (!session.selectedId || !confirmApply || running || applying) return;
+    setApplying(true); setReviewError('');
+    try { await applyWorkspaceChanges(session.selectedId, confirmApply); setAppliedVersion(confirmApply); setConfirmApply(null); }
+    catch (cause) { setConfirmApply(null); setReviewError(cause instanceof Error ? cause.message : 'Could not apply changes.'); }
+    finally { setApplying(false); }
+  }
 
   useEffect(() => {
     if (!chatMenu) return;
@@ -77,6 +135,7 @@ export function Workspace() {
       if (await session.steer(prompt)) setText(current => current.trim() === prompt ? '' : current);
       return;
     }
+    if (!await session.prepareRepository()) return;
     setText('');
     void session.send(prompt);
   }
@@ -88,6 +147,8 @@ export function Workspace() {
       model={session.model} models={agent?.models ?? []} onModelChange={session.chooseModel}
       homeModelId={session.homeModelId} effort={session.effort} onEffortChange={session.setEffort}
       running={running} stopping={session.stopping} steering={session.steering}
+      mode={session.mode} onModeChange={session.setMode} modeLocked={!!session.selectedId}
+      validating={session.validating}
     />
   );
 
@@ -104,39 +165,48 @@ export function Workspace() {
         <div className="chat-actions"><button className="chat-menu-trigger" aria-label={`Actions for ${chat.title}`} aria-expanded={chatMenu === chat.id} disabled={running} onClick={() => setChatMenu(chatMenu === chat.id ? null : chat.id)}>⋯</button>
           {chatMenu === chat.id && <div className="chat-menu" role="menu">
             <button role="menuitem" onClick={() => { setChatMenu(null); setChatName(chat.title); setChatError(''); setChatDialog({ action: 'rename', id: chat.id, title: chat.title }); }}>Rename</button>
-            <button role="menuitem" className="chat-delete" onClick={() => { setChatMenu(null); setChatError(''); setChatDialog({ action: 'delete', id: chat.id, title: chat.title }); }}>Delete</button>
+            <button role="menuitem" className="chat-delete" onClick={() => { setChatMenu(null); setChatError(''); setChatDialog({ action: 'delete', id: chat.id, title: chat.title, mode: chat.mode }); }}>Delete</button>
           </div>}
         </div>
       </div>) : <div className="empty-side">No recent sessions</div>}
       <div className="bottom"><button className="profile" onClick={() => visit('/customize')}><span className="avatar">A</span>Agrippa workspace</button></div>
     </aside>
-    <main className="main">
+    <main className={`main ${reviewOpen ? 'review-open' : ''}`}>
       <header className="header"><div className="row"><button className="iconbtn mobile-toggle" aria-label="Open sidebar" onClick={() => setSidebar(!sidebar)}><Icon name="panel" /></button><span className="header-title">{page ? page[0] : messages.length ? 'Agent session' : ''}</span></div><div className="header-actions"><span className="preview">Preview</span></div></header>
       {section && !page ? <div className="view"><h1>Page not found</h1><button onClick={() => visit('/')}>Go to new chat</button></div> : page ? <div className="view"><h1>{page[0]}</h1><p>{page[1]}</p><div className="empty-card"><h2>{page[2]}</h2><p>{page[3]}</p></div></div> : messages.length ? (
         <div className="chat">
           <div className="messages" aria-label="Conversation">
-            {messages.map(message => (
-              message.role === 'activity' ? (
-                <AgentActivity key={message.id} entries={message.entries ?? []} finished={!!message.finished} />
-              ) : (
-                <div key={message.id} className={message.role === 'user' ? 'user-msg' : 'agent-msg'}>
-                  {message.role === 'agent' ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown> : message.text}
-                </div>
-              )
-            ))}
+            {turns.map((turn, index) => <div key={turn.id}>
+              {turn.prompt && (editingMessage?.id === turn.id ? <div ref={editorRef} className="inline-editor" onKeyDown={event => { if (event.key === 'Escape' && !running && !editorRef.current?.querySelector('[aria-label="Model and thinking level"][aria-expanded="true"]')) setEditingMessage(null); }}>
+                <Composer inline text={editingMessage.text} onTextChange={value => setEditingMessage(current => current ? { ...current, text: value } : current)}
+                  onSend={() => { const value = editingMessage.text.trim(); if (value && !running) void session.send(value, turn.id, () => setEditingMessage(null)); }}
+                  onCancel={() => setEditingMessage(null)} onStop={() => void session.stop()} model={session.model} models={agent?.models ?? []} onModelChange={session.chooseModel}
+                  homeModelId={session.homeModelId} effort={session.effort} onEffortChange={session.setEffort} running={running} stopping={session.stopping} steering={session.steering}
+                  mode={session.mode} onModeChange={session.setMode} modeLocked validating={false} />
+              </div> : index === turns.length - 1 && turn.prompt.turnStatus === 'completed' && !running && !turn.activity.some(item => item.role === 'user')
+                ? <button className="user-msg editable-message" aria-label="Edit last message" onClick={() => setEditingMessage({ id: turn.id, text: turn.prompt!.text })}>{turn.prompt.text}</button>
+                : <div className="user-msg">{turn.prompt.text}</div>)}
+              {turn.activity.some(item => item.role !== 'interaction') && <AgentActivity items={turn.activity.filter(item => item.role !== 'interaction')} finished={!(running && session.activeRunId === turn.id)} />}
+              {turn.activity.filter(item => item.role === 'interaction').map(item => <div key={item.id} className="interaction-history">{item.text}</div>)}
+              {turn.answer && <div className="agent-msg"><ReactMarkdown remarkPlugins={[remarkGfm]}>{turn.answer.text}</ReactMarkdown></div>}
+            </div>)}
           </div>
-          {session.activity && <p className="status" role="status">{session.activity}</p>}
+          {session.activity && !session.interactions.length && <p className="status" role="status">{session.activity}</p>}
           {session.error && <p className="notice" role="alert">{session.error}</p>}
+          {session.mode === 'code' && <ChangesCard files={files} onReview={openReview} />}
+          {session.mode === 'code' && !files.length && <div className="workspace-review"><button className="review-button" onClick={() => openReview()}>Review changes</button></div>}
+          {session.interactions.map(interaction => <InteractionCard key={interaction.id} interaction={interaction} responding={session.responding} onRespond={answer => void session.respond(interaction.id, answer)} />)}
           {composer}
-          <div className="status">Local workspace{session.model && ` · ${session.model.provider}`}</div>
+          <div className="status">{session.mode === 'code' ? `Full host access · ${session.repositoryPath}` : 'Local workspace'}{session.model && ` · ${session.model.provider}`}</div>
         </div>
       ) : (
         <div className="center">
           <div className="landing">
             <div className="context-line">
-              <span className="select-button"><Icon name="code" />{agent ? agent.repository : 'No repository connected'}</span>
+              <span className="select-button"><Icon name="code" />{session.mode === 'code' ? (session.repositoryPath.split('/').filter(Boolean).at(-1) || 'Choose a repository') : agent ? agent.repository : 'No repository connected'}</span>
               <span className="select-button"><Icon name="cloud" />{session.model?.provider ?? 'Local workspace'}</span>
             </div>
+            {session.mode === 'code' && <label className="repository-path">Repository path<input aria-label="Repository path" value={session.repositoryPath} disabled={session.validating} onChange={event => session.setRepositoryPath(event.target.value)} placeholder="/absolute/path/to/repository" /></label>}
             {composer}
             <div className="suggestions">
               {suggestions.map(item => (
@@ -149,30 +219,60 @@ export function Workspace() {
               ))}
             </div>
             {session.error ? <p className="hint" role="status">{session.error}</p> : agent && (
-              <p className="hint">Read-only repository snapshot at {agent.revision.slice(0, 8)}.</p>
+              <p className="hint">{session.mode === 'code' ? 'Full access allows unsandboxed commands and network access without approval.' : `Read-only repository snapshot at ${agent.revision.slice(0, 8)}.`}</p>
             )}
           </div>
         </div>
       )}
+      {reviewOpen && session.mode === 'code' && session.selectedId && <ChangeReview files={files} running={running} loading={reviewLoading} error={reviewError} applied={!!appliedVersion && (!files.length || appliedVersion === review?.version)} applying={applying} onApply={() => { if (review) setConfirmApply(review.version); }} onClose={() => setReviewOpen(false)} onRefresh={() => void refreshChanges(true)} sessionId={session.selectedId} focusedPath={focusedPath} />}
     </main>
+
+    {confirmApply && <div className="scrim" onClick={() => { if (!applying) setConfirmApply(null); }}><div className="dialog chat-dialog" role="dialog" aria-modal="true" aria-labelledby="apply-title" onClick={event => event.stopPropagation()}><h2 id="apply-title">Apply changes?</h2><p>Apply the reviewed changes to {session.repositoryPath}? Changes that conflict with the current repository will not be applied.</p><div className="chat-dialog-actions"><button disabled={applying} onClick={() => setConfirmApply(null)}>Cancel</button><button className="primary-action" disabled={applying || running} onClick={() => void applyChanges()}>{applying ? 'Applying…' : 'Apply changes'}</button></div></div></div>}
     {search && <div className="scrim" onClick={() => setSearch(false)}><div className="dialog" role="dialog" aria-label="Search sessions" onClick={event => event.stopPropagation()}><input autoFocus placeholder="Search sessions" aria-label="Search sessions" /><p>Search will be available when session history is connected.</p><button onClick={() => setSearch(false)}>Close</button></div></div>}
     {chatDialog && <div className="scrim" onClick={() => { if (!chatSaving) setChatDialog(null); }}><div className="dialog chat-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-dialog-title" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape' && !chatSaving) setChatDialog(null); }}>
       <h2 id="chat-dialog-title">{chatDialog.action === 'rename' ? 'Rename chat' : 'Delete chat?'}</h2>
-      {chatDialog.action === 'rename' ? <form onSubmit={event => { event.preventDefault(); void updateChat(); }}><input autoFocus aria-label="Chat name" value={chatName} maxLength={120} onChange={event => setChatName(event.target.value)} /><div className="chat-dialog-actions"><button type="button" disabled={chatSaving} onClick={() => setChatDialog(null)}>Cancel</button><button className="primary-action" disabled={chatSaving || !chatName.trim()} type="submit">Save</button></div></form> : <><p>Delete “{chatDialog.title}” and its saved conversation? This cannot be undone.</p><div className="chat-dialog-actions"><button autoFocus disabled={chatSaving} onClick={() => setChatDialog(null)}>Cancel</button><button className="delete-action" disabled={chatSaving} onClick={() => void updateChat()}>Delete chat</button></div></>}
+      {chatDialog.action === 'rename' ? <form onSubmit={event => { event.preventDefault(); void updateChat(); }}><input autoFocus aria-label="Chat name" value={chatName} maxLength={120} onChange={event => setChatName(event.target.value)} /><div className="chat-dialog-actions"><button type="button" disabled={chatSaving} onClick={() => setChatDialog(null)}>Cancel</button><button className="primary-action" disabled={chatSaving || !chatName.trim()} type="submit">Save</button></div></form> : <><p>Delete “{chatDialog.title}” and its saved conversation?{chatDialog.mode === 'code' && ' Its isolated workspace and changes will also be deleted.'} This cannot be undone.</p><div className="chat-dialog-actions"><button autoFocus disabled={chatSaving} onClick={() => setChatDialog(null)}>Cancel</button><button className="delete-action" disabled={chatSaving} onClick={() => void updateChat()}>Delete chat</button></div></>}
       {chatError && <p role="alert">{chatError}</p>}
     </div></div>}
   </div>;
 }
 
-function AgentActivity({ entries, finished }: { entries: ActivityEntry[]; finished: boolean }) {
-  const toolCount = entries.filter(entry => entry.kind === 'tool').length;
-  return <details className="tool-activity" key={finished ? 'finished' : 'running'} open={!finished}>
-    <summary>{finished ? `Worked${toolCount ? ` · ${toolCount} ${toolCount === 1 ? 'tool call' : 'tool calls'}` : ''}` : 'Working…'}</summary>
-    <div className="tool-activity-list">{entries.map(entry => entry.kind === 'thinking'
-      ? <div key={`thinking:${entry.id}`} className="activity-thinking"><span>Thinking</span><div>{entry.text}</div></div>
-      : <div key={`tool:${entry.id}`} className="tool-activity-row">
-        <span aria-label={entry.status === 'unfinished' ? 'not completed' : entry.status}>{entry.status === 'running' ? '◌' : entry.status === 'completed' ? '✓' : '×'}</span>
-        <span>{entry.tool === 'read_repository_file' ? 'Read file' : entry.tool === 'list_repository_files' ? 'List files' : entry.tool}{entry.detail && <> <code>{entry.detail}</code></>}{entry.status === 'unfinished' && ' (not completed)'}</span>
-      </div>)}</div>
+function AgentActivity({ items, finished }: { items: Message[]; finished: boolean }) {
+  return <details className="run-activity" key={finished ? 'finished' : 'running'} open={!finished}>
+    <summary>{finished ? 'Worked' : 'Working…'}<span className="activity-chevron" aria-hidden="true">›</span></summary>
+    <div className="run-activity-content">{items.map(message => message.role === 'activity'
+      ? <ActivityBlock key={message.id} entries={message.entries ?? []} />
+      : message.role === 'user'
+        ? <div key={message.id} className="user-msg">{message.text}</div>
+        : message.role === 'interaction' ? <div key={message.id} className="interaction-history">{message.text}</div> : <div key={message.id} className="agent-msg activity-commentary"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown></div>
+    )}</div>
   </details>;
+}
+
+function ActivityBlock({ entries }: { entries: ActivityEntry[] }) {
+  const groups: ActivityEntry[][] = [];
+  for (const entry of entries) {
+    const last = groups.at(-1);
+    if (entry.kind === 'tool' && last?.[0].kind === 'tool') last.push(entry);
+    else groups.push([entry]);
+  }
+  return <>{groups.map(group => {
+    const first = group[0];
+    if (first.kind === 'thinking') return <details className="activity-detail" key={`thinking:${first.id}`}>
+      <summary>Thought<span className="activity-chevron" aria-hidden="true">›</span></summary>
+      <div className="activity-thought">{first.text}</div>
+    </details>;
+    const tools = group.filter((entry): entry is Extract<ActivityEntry, { kind: 'tool' }> => entry.kind === 'tool');
+    const running = tools.some(tool => tool.status === 'running');
+    const label = tools.every(tool => tool.tool === 'command') ? `${running ? 'Running' : 'Ran'} ${tools.length} ${tools.length === 1 ? 'command' : 'commands'}`
+      : tools.every(tool => tool.tool === 'read_repository_file' || tool.tool === 'list_repository_files') ? `Explored ${tools.length} ${tools.length === 1 ? 'file' : 'files'}`
+      : `${running ? 'Using' : 'Used'} ${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}`;
+    return <details className="activity-detail" key={`tools:${first.id}`} open={running || undefined}>
+      <summary>{label}<span className="activity-chevron" aria-hidden="true">›</span></summary>
+      <div className="activity-tools">{tools.map(entry => <div key={entry.id} className="tool-activity-row">
+        <span aria-label={entry.status === 'unfinished' ? 'not completed' : entry.status}>{entry.status === 'running' ? '◌' : entry.status === 'completed' ? '✓' : '×'}</span>
+        <div><span>{entry.tool === 'read_repository_file' ? 'Read file' : entry.tool === 'list_repository_files' ? 'List files' : entry.tool === 'command' ? 'Run command' : entry.tool === 'file_change' ? 'Edit files' : entry.tool}{entry.detail && <> <code>{entry.detail}</code></>}{entry.exitCode != null && entry.exitCode !== 0 && ` (exit ${entry.exitCode})`}{entry.status === 'unfinished' && ' (not completed)'}</span>{entry.output && <details className="command-output" open={entry.status === 'running'}><summary>Output</summary><pre>{entry.output}</pre></details>}</div>
+      </div>)}</div>
+    </details>;
+  })}</>;
 }

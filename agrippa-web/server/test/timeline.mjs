@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { updateActivity, finishActivity } from '../../src/features/agents/timeline.ts';
+import { updateActivity, finishActivity, groupTurns } from '../../src/features/agents/timeline.ts';
 
 let messages = [{ id: 'request', role: 'user', text: 'Question' }];
 const apply = event => { messages = updateActivity(messages, 'request', event); };
@@ -15,8 +15,19 @@ messages.push({ id: 'reply', role: 'agent', text: 'An intermediate reply' });
 apply({ type: 'tool', itemId: 'other', tool: 'list_repository_files', detail: '', status: 'running' });
 assert.equal(messages[2].role, 'agent');
 assert.equal(messages[3].role, 'activity');
-messages = finishActivity(messages, 'request');
+messages = finishActivity(messages, 'request', 'completed');
+assert.equal(messages[0].turnStatus, 'completed');
 assert(messages[1].finished && messages[3].finished);
 assert.equal(messages[3].entries[0].status, 'unfinished');
 assert.equal(messages[1].entries[1].status, 'completed');
+messages.push({ id: 'steer', runId: 'request', role: 'user', text: 'Please continue' });
+messages.push({ id: 'answer', runId: 'request', role: 'agent', text: 'Final answer' });
+messages.push({ id: 'next', runId: 'next', role: 'user', text: 'Another question' });
+messages.push({ id: 'next-answer', runId: 'next', role: 'agent', text: 'Another answer' });
+const turns = groupTurns(messages);
+assert.equal(turns.length, 2);
+assert.equal(turns[0].answer.id, 'answer');
+assert.deepEqual(turns[0].activity.map(message => message.id), [messages[1].id, 'reply', messages[3].id, 'steer']);
+assert.equal(turns[1].answer.id, 'next-answer');
+assert.equal(groupTurns(messages.slice(0, 4))[0].answer, undefined);
 console.log('Passed: ordered reasoning and tool activity, completion, interleaved replies, and unfinished calls.');

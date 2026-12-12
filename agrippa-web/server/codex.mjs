@@ -9,7 +9,7 @@ export class CodexConnection {
   #exit;
   #resolveExit;
 
-  constructor({ binary, cwd, codexHome, environment, onEvent, onToolCall, onClose }) {
+  constructor({ binary, cwd, codexHome, environment, onEvent, onToolCall, onServerRequest, onClose }) {
     this.#exit = new Promise(resolve => { this.#resolveExit = resolve; });
     this.#child = spawn(binary, ['app-server', '--stdio'], {
       cwd,
@@ -37,6 +37,11 @@ export class CodexConnection {
           void Promise.resolve().then(() => onToolCall(message.params)).then(
             text => this.#toolResult(message.id, true, text),
             error => this.#toolResult(message.id, false, error.message),
+          );
+        } else if (onServerRequest) {
+          void Promise.resolve().then(() => onServerRequest(message.id, message.method, message.params)).then(
+            result => { if (!this.#closed && result !== undefined) this.#write({ id: message.id, result }); },
+            error => { if (!this.#closed) this.#write({ id: message.id, error: { code: -32000, message: error.message } }); },
           );
         } else {
           this.#write({ id: message.id, error: { code: -32601, message: 'This action is unavailable in repository sessions.' } });

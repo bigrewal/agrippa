@@ -1,28 +1,60 @@
 import type { AgentEvent } from '../../api/agent';
 
 type ToolEvent = Extract<AgentEvent, { type: 'tool' }>;
+type ToolOutputEvent = Extract<AgentEvent, { type: 'tool_output' }>;
 type ThinkingEvent = Extract<AgentEvent, { type: 'thinking_delta' | 'thinking_done' }>;
 
 export type ActivityEntry =
   | { kind: 'thinking'; id: string; parts: Record<string, string>; text: string }
-  | { kind: 'tool'; id: string; tool: string; detail: string; status: ToolEvent['status'] | 'unfinished' };
+  | { kind: 'tool'; id: string; tool: string; detail: string; status: ToolEvent['status'] | 'unfinished'; output?: string; exitCode?: number };
 
 export interface Message {
   id: string;
-  role: 'user' | 'agent' | 'activity';
+  role: 'user' | 'agent' | 'activity' | 'interaction';
   text: string;
   runId?: string;
   entries?: ActivityEntry[];
   finished?: boolean;
+  turnStatus?: 'completed' | 'failed' | 'interrupted';
 }
 
-export function updateActivity(messages: Message[], runId: string, event: ToolEvent | ThinkingEvent): Message[] {
+export interface TranscriptTurn {
+  id: string;
+  prompt?: Message;
+  activity: Message[];
+  answer?: Message;
+}
+
+// Steering messages belong to the current run, even though they are user messages.
+export function groupTurns(messages: Message[]): TranscriptTurn[] {
+  const turns: { id: string; prompt?: Message; items: Message[] }[] = [];
+  for (const message of messages) {
+    let turn = turns.at(-1);
+    if (!turn || (message.role === 'user' && (!message.runId || message.runId === message.id))) {
+      turn = { id: message.runId ?? message.id, items: [] };
+      turns.push(turn);
+      if (message.role === 'user') { turn.prompt = message; continue; }
+    }
+    turn.items.push(message);
+  }
+  return turns.map(({ id, prompt, items }) => {
+    const last = items.at(-1);
+    const answer = last?.role === 'agent' ? last : undefined;
+    return { id, prompt, activity: answer ? items.slice(0, -1) : items, answer };
+  });
+}
+
+export function updateActivity(messages: Message[], runId: string, event: ToolEvent | ToolOutputEvent | ThinkingEvent): Message[] {
   const itemId = event.itemId;
-  const group = messages.find(message => message.role === 'activity' && message.runId === runId && message.entries?.some(entry => entry.id === itemId && entry.kind === (event.type === 'tool' ? 'tool' : 'thinking')));
-  const previous = group?.entries?.find(entry => entry.id === itemId && entry.kind === (event.type === 'tool' ? 'tool' : 'thinking'));
+  const entryKind = event.type === 'tool' || event.type === 'tool_output' ? 'tool' : 'thinking';
+  const group = messages.find(message => message.role === 'activity' && message.runId === runId && message.entries?.some(entry => entry.id === itemId && entry.kind === entryKind));
+  const previous = group?.entries?.find(entry => entry.id === itemId && entry.kind === entryKind);
   let entry: ActivityEntry;
   if (event.type === 'tool') {
-    entry = { kind: 'tool', id: itemId, tool: event.tool, detail: event.detail, status: event.status };
+    entry = { kind: 'tool', id: itemId, tool: event.tool, detail: event.detail, status: event.status, output: event.output ?? (previous?.kind === 'tool' ? previous.output : undefined), exitCode: event.exitCode };
+  } else if (event.type === 'tool_output') {
+    const prior: Extract<ActivityEntry, { kind: 'tool' }> = previous?.kind === 'tool' ? previous : { kind: 'tool', id: itemId, tool: 'command', detail: '', status: 'running' };
+    entry = { ...prior, output: ((prior.output ?? '') + event.text).slice(0, 65_536) };
   } else {
     const parts = { ...(previous?.kind === 'thinking' ? previous.parts : {}) };
     if (event.type === 'thinking_delta') {
@@ -46,8 +78,8 @@ export function updateActivity(messages: Message[], runId: string, event: ToolEv
   return [...messages, { id: `activity:${runId}:${messages.length}`, role: 'activity', text: '', runId, entries: [entry] }];
 }
 
-export function finishActivity(messages: Message[], runId: string): Message[] {
-  return messages.map(message => message.role === 'activity' && message.runId === runId
+export function finishActivity(messages: Message[], runId: string, status?: Message['turnStatus']): Message[] {
+  return messages.map(message => message.role === 'user' && message.id === runId && status ? { ...message, turnStatus: status } : message.role === 'activity' && message.runId === runId
     ? { ...message, finished: true, entries: message.entries?.map(entry => entry.kind === 'tool' && entry.status === 'running' ? { ...entry, status: 'unfinished' } : entry) }
     : message);
 }

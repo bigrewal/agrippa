@@ -1,5 +1,6 @@
 export interface AgentStatus {
   repository: string;
+  repositoryPath: string;
   revision: string;
   defaultModelId: string;
   models: AgentModel[];
@@ -15,17 +16,28 @@ export interface AgentModel {
   switchableFrom?: string[];
 }
 
+export interface AgentInteraction {
+  id: string; kind: 'command' | 'file' | 'question'; itemId: string;
+  reason?: string; command?: string; cwd?: string; grantRoot?: string;
+  networkApprovalContext?: unknown; additionalPermissions?: unknown; decisions?: string[];
+  questions?: { id: string; header: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description: string }[] | null }[];
+  isBlocking?: boolean;
+}
+
 export type AgentEvent =
   | { type: 'status'; message: string }
   | { type: 'delta' | 'message'; itemId: string; text: string }
   | { type: 'thinking_delta'; itemId: string; kind: 'summary' | 'content'; index: number; text: string }
   | { type: 'thinking_done'; itemId: string; summary: string[]; content: string[] }
   | { type: 'steer'; itemId: string; text: string }
-  | { type: 'tool'; itemId: string; tool: string; detail: string; status: 'running' | 'completed' | 'failed' }
+  | { type: 'tool'; itemId: string; tool: string; detail: string; status: 'running' | 'completed' | 'failed'; output?: string; exitCode?: number }
+  | { type: 'tool_output'; itemId: string; text: string }
+  | { type: 'interaction'; interaction: AgentInteraction }
+  | { type: 'interaction_resolved'; interactionId: string; outcome: string; summary?: { question: string; answer: string }[] }
   | { type: 'done'; status: 'completed' | 'interrupted' | 'failed'; message?: string };
 
 export interface SavedChatSummary {
-  id: string; title: string; updatedAt: string; modelId: string; homeModelId: string; effort: string | null;
+  id: string; title: string; updatedAt: string; modelId: string; homeModelId: string; effort: string | null; mode?: 'ask' | 'code'; repositoryPath?: string;
 }
 export interface SavedChat extends SavedChatSummary {
   threadId: string | null;
@@ -44,6 +56,23 @@ export async function getAgentSession(id: string): Promise<SavedChat> {
   const response = await fetch(`/api/agent/sessions/${id}`);
   if (!response.ok) throw new Error('Could not load this chat.');
   return response.json();
+}
+
+export async function getWorkspaceDiff(id: string): Promise<{ diff: string; version: string }> {
+  const response = await fetch(`/api/agent/sessions/${id}/diff`);
+  if (!response.ok) { const error = await response.json().catch(() => null); throw new Error(error?.error || 'Could not load changes.'); }
+  return response.json();
+}
+
+export async function applyWorkspaceChanges(id: string, version: string): Promise<void> {
+  const response = await fetch(`/api/agent/sessions/${id}/apply`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version }) });
+  if (!response.ok) { const error = await response.json().catch(() => null); throw new Error(error?.error || 'Could not apply changes.'); }
+}
+
+export async function validateRepository(path: string): Promise<string> {
+  const response = await fetch('/api/agent/repositories/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
+  if (!response.ok) { const error = await response.json().catch(() => null); throw new Error(error?.error || 'Could not open this repository.'); }
+  return (await response.json()).path;
 }
 
 export async function saveChatSettings(id: string, modelId: string, effort: string | null) {
@@ -71,7 +100,7 @@ export async function getAgentStatus(signal: AbortSignal): Promise<AgentStatus> 
   return response.json();
 }
 
-async function post(sessionId: string, operation: 'turns' | 'interrupt' | 'steer', data: object) {
+async function post(sessionId: string, operation: 'turns' | 'interrupt' | 'steer' | 'respond', data: object) {
   const response = await fetch(`/api/agent/sessions/${sessionId}/${operation}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -91,12 +120,17 @@ export async function streamTurn(
   followup: boolean,
   modelId: string,
   effort: string | null,
+  mode: 'ask' | 'code',
+  repositoryPath: string,
   onEvent: (event: AgentEvent) => void,
+  editOf?: string,
+  onAccepted?: () => void,
 ) {
-  const response = await post(sessionId, 'turns', { requestId, prompt, followup, modelId, effort });
+  const response = await post(sessionId, 'turns', { requestId, prompt, followup, modelId, effort, mode, repositoryPath, ...(editOf ? { editOf } : {}) });
   if (!response.body || !response.headers.get('content-type')?.includes('application/x-ndjson')) {
     throw new Error('The agent API did not return a stream.');
   }
+  onAccepted?.();
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
   try {
@@ -127,4 +161,8 @@ export async function steerTurn(sessionId: string, requestId: string, prompt: st
   const messageId = crypto.randomUUID();
   await post(sessionId, 'steer', { requestId, prompt, messageId });
   return messageId;
+}
+
+export async function respondToInteraction(sessionId: string, requestId: string, interactionId: string, response: { decision: string } | { answers: Record<string, string> }) {
+  await post(sessionId, 'respond', { requestId, interactionId, ...response });
 }

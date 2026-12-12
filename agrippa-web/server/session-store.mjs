@@ -29,7 +29,11 @@ export class SessionStore {
     try { content = readFileSync(join(this.dir(id), 'events.ndjson'), 'utf8'); }
     catch (error) { if (error.code === 'ENOENT') return []; throw error; }
     // A crash can leave a partial final line; completed lines remain usable.
-    return content.split('\n').slice(0, -1).map(line => JSON.parse(line));
+    const records = content.split('\n').slice(0, -1).map(line => JSON.parse(line));
+    const edits = this.get(id)?.edits ?? [];
+    const superseded = new Set(edits.map(edit => edit.previousRequestId));
+    const committed = new Set(edits.map(edit => edit.requestId));
+    return records.filter(record => !superseded.has(record.requestId) && (!record.editTransaction || committed.has(record.editTransaction)));
   }
   list() {
     return readdirSync(this.root, { withFileTypes: true }).filter(item => item.isDirectory())

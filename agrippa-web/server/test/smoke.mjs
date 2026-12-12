@@ -10,6 +10,7 @@ import { openRepository } from '../repository.mjs';
 
 assert(process.env.AGRIPPA_CODEX_BIN, 'Set AGRIPPA_CODEX_BIN to the Agrippa-compatible Codex fork binary.');
 const repository = await mkdtemp(join(tmpdir(), 'agrippa-smoke-'));
+const dataDir = await mkdtemp(join(tmpdir(), 'agrippa-smoke-data-'));
 const fixture = createBedrockFixture().listen(0, '127.0.0.1');
 await once(fixture, 'listening');
 let gateway;
@@ -30,7 +31,7 @@ try {
     env: {
       ...process.env,
       AGRIPPA_REPO_DIR: repository,
-      AGRIPPA_DATA_DIR: join(repository, 'chat-data'),
+      AGRIPPA_DATA_DIR: dataDir,
       AGRIPPA_AGENT_PORT: '0',
       AGRIPPA_MODEL_PROVIDER: 'bedrock',
       AGRIPPA_MODEL: 'global.xai.grok-4.7',
@@ -51,6 +52,9 @@ try {
   const catalog = await (await fetch(`${origin}/api/agent/status`)).json();
   const model = catalog.models.find(choice => choice.id === catalog.defaultModelId);
   assert(model.efforts.includes('low'));
+  const validate = path => fetch(`${origin}/api/agent/repositories/validate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
+  assert.equal((await validate('relative/path')).status, 400);
+  assert.equal((await validate(repository)).status, 200);
   const sentEfforts = new Map();
   fixture.on('fixtureReasoningEffort', (prompt, effort) => sentEfforts.set(prompt, effort));
 
@@ -75,6 +79,56 @@ try {
   assert.equal(startedTool.detail, 'README.md');
   assert(first.some(event => event.type === 'tool' && event.itemId === startedTool.itemId && event.status === 'completed'), JSON.stringify(first));
   assert.equal(first.at(-1).status, 'completed');
+
+  const questionRequestId = randomUUID();
+  const questionResponse = await post('turns', { requestId: questionRequestId, prompt: 'Run the interactive question fixture.', followup: true, modelId: model.id });
+  const questionReader = questionResponse.body.pipeThrough(new TextDecoderStream()).getReader();
+  let questionStream = '';
+  while (!questionStream.includes('"type":"interaction"')) {
+    const chunk = await questionReader.read();
+    assert(!chunk.done, `No Codex question request: ${questionStream}`);
+    questionStream += chunk.value;
+  }
+  const questionEvent = questionStream.split('\n').filter(Boolean).map(JSON.parse).find(event => event.type === 'interaction');
+  assert.equal(questionEvent.interaction.questions[0].question, 'Which style?');
+  assert.equal((await post('respond', { requestId: questionRequestId, interactionId: questionEvent.interaction.id, answers: { style: 'Minimal' } })).status, 200);
+  while (true) { const chunk = await questionReader.read(); if (chunk.done) break; questionStream += chunk.value; }
+  assert(questionStream.includes('"outcome":"answered"'));
+  const editId = randomUUID();
+  let editInput;
+  const captureEditInput = input => { editInput ??= input; };
+  fixture.on('fixtureModelInput', captureEditInput);
+  const editedResponse = await post('turns', { requestId: editId, editOf: questionRequestId, prompt: 'Please read the README after editing.', followup: true, modelId: model.id });
+  assert.equal(editedResponse.status, 200, await editedResponse.clone().text());
+  const editedEvents = (await editedResponse.text()).trim().split('\n').map(JSON.parse);
+  fixture.off('fixtureModelInput', captureEditInput);
+  assert.equal(editedEvents.at(-1).status, 'completed');
+  assert(JSON.stringify(editInput).includes('Please read the README.'));
+  assert(!JSON.stringify(editInput).includes('Run the interactive question fixture.'));
+  const afterEdit = await (await fetch(`${origin}/api/agent/sessions/${session}`)).json();
+  assert(afterEdit.events.some(record => record.requestId === editId && record.prompt?.includes('after editing')));
+  assert(!afterEdit.events.some(record => record.requestId === questionRequestId));
+  assert(afterEdit.events.some(record => record.prompt === 'Please read the README.'));
+  assert.equal((await post('turns', { requestId: randomUUID(), editOf: questionRequestId, prompt: 'Stale edit', followup: true, modelId: model.id })).status, 409);
+  const firstEditSession = randomUUID();
+  const firstEditRun = randomUUID();
+  const firstEditPost = payload => fetch(`${origin}/api/agent/sessions/${firstEditSession}/turns`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(25_000) });
+  const initial = await firstEditPost({ requestId: firstEditRun, prompt: 'First question.', modelId: model.id });
+  assert.equal((await initial.text()).trim().split('\n').map(JSON.parse).at(-1).status, 'completed');
+  const replacementFirstId = randomUUID();
+  const firstEdit = await firstEditPost({ requestId: replacementFirstId, editOf: firstEditRun, prompt: 'Replacement first question.', modelId: model.id, followup: true });
+  assert.equal(firstEdit.status, 200, await firstEdit.clone().text());
+  assert.equal((await firstEdit.text()).trim().split('\n').map(JSON.parse).at(-1).status, 'completed');
+  const editedFirstChat = await (await fetch(`${origin}/api/agent/sessions/${firstEditSession}`)).json();
+  assert.equal(editedFirstChat.events.filter(record => record.prompt !== undefined).length, 1);
+  assert.equal(editedFirstChat.title, 'Replacement first question.');
+  await fetch(`${origin}/api/agent/sessions/${firstEditSession}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'My custom name' }) });
+  const repeatedEdit = await firstEditPost({ requestId: randomUUID(), editOf: replacementFirstId, prompt: 'Another replacement.', modelId: model.id, followup: true });
+  assert.equal(repeatedEdit.status, 200, await repeatedEdit.clone().text());
+  assert.equal((await repeatedEdit.text()).trim().split('\n').map(JSON.parse).at(-1).status, 'completed');
+  const renamedEditChat = await (await fetch(`${origin}/api/agent/sessions/${firstEditSession}`)).json();
+  assert.equal(renamedEditChat.title, 'My custom name');
+  assert.deepEqual(renamedEditChat.events.filter(record => record.prompt !== undefined).map(record => record.prompt), ['Another replacement.']);
 
   const savedBefore = await (await fetch(`${origin}/api/agent/sessions/${session}`)).json();
   assert(savedBefore.threadId, 'Codex thread ID must be persisted');
@@ -154,6 +208,53 @@ try {
   const unsupported = await post('turns', { requestId: randomUUID(), prompt: 'Invalid effort', modelId: model.id, effort: 'unsupported' });
   assert.equal(unsupported.status, 400);
 
+  const codingSession = randomUUID();
+  const codingRunId = randomUUID();
+  const codingResponse = await fetch(`${origin}/api/agent/sessions/${codingSession}/turns`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestId: codingRunId, prompt: 'Run the native coding fixture.', modelId: model.id, effort: 'low', mode: 'code', repositoryPath: repository }), signal: AbortSignal.timeout(25_000) });
+  assert.equal(codingResponse.status, 200);
+  const codingEvents = (await codingResponse.text()).trim().split('\n').map(JSON.parse);
+  assert(codingEvents.some(event => event.type === 'tool' && event.tool === 'command' && event.status === 'completed'), JSON.stringify(codingEvents));
+  assert(codingEvents.some(event => event.type === 'tool' && event.output?.includes('CODE_TEST_OK')), JSON.stringify(codingEvents));
+  assert(codingEvents.some(event => event.type === 'tool_output'), JSON.stringify(codingEvents));
+  const review = await (await fetch(`${origin}/api/agent/sessions/${codingSession}/diff`)).json();
+  assert(review.diff.includes('CODING_FIXTURE_CHANGE'), JSON.stringify(review));
+  assert.equal(await (await import('node:fs/promises')).readFile(join(repository, 'README.md'), 'utf8'), 'Uncommitted changes must stay local.\n');
+  const patchResponse = await fetch(`${origin}/api/agent/sessions/${codingSession}/patch`);
+  assert.equal(patchResponse.status, 200);
+  assert((await patchResponse.text()).includes('CODING_FIXTURE_CHANGE'));
+  const codingEdit = await fetch(`${origin}/api/agent/sessions/${codingSession}/turns`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestId: randomUUID(), editOf: codingRunId, prompt: 'Explain the changes.', followup: true, modelId: model.id, effort: 'low' }), signal: AbortSignal.timeout(25_000) });
+  assert.equal(codingEdit.status, 200, await codingEdit.clone().text());
+  assert.equal((await codingEdit.text()).trim().split('\n').map(JSON.parse).at(-1).status, 'completed');
+  assert((await (await fetch(`${origin}/api/agent/sessions/${codingSession}/diff`)).json()).diff.includes('CODING_FIXTURE_CHANGE'));
+  fixture.probePath = join(dataDir, 'private-probe');
+  await writeFile(fixture.probePath, 'SYNTHETIC_PRIVATE_MARKER\n');
+  const probe = async () => {
+    const result = await fetch(`${origin}/api/agent/sessions/${codingSession}/turns`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: randomUUID(), prompt: 'Run the sandbox read fixture.', followup: true, modelId: model.id, effort: 'low' }), signal: AbortSignal.timeout(25_000) });
+    return (await result.text()).trim().split('\n').map(JSON.parse);
+  };
+  const fullEvents = await probe();
+  assert(fullEvents.some(event => event.type === 'tool' && event.output?.includes('SYNTHETIC_PRIVATE_MARKER')), JSON.stringify(fullEvents));
+  assert(!fullEvents.some(event => event.type === 'interaction' && event.interaction.kind === 'command'));
+  gateway.kill();
+  await once(gateway, 'close');
+  // Existing chats with the old setting must also use full access after restart.
+  const metadataPath = join(dataDir, 'chats', codingSession, 'session.json');
+  const metadata = JSON.parse(await (await import('node:fs/promises')).readFile(metadataPath, 'utf8'));
+  metadata.accessMode = 'approval';
+  await writeFile(metadataPath, JSON.stringify(metadata));
+  gateway = startGateway();
+  const [accessRestart] = await once(gateway.stdout, 'data');
+  origin = accessRestart.toString().trim().match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+  assert(origin, accessRestart.toString());
+  const resumedEvents = await probe();
+  assert(resumedEvents.some(event => event.type === 'tool' && event.output?.includes('SYNTHETIC_PRIVATE_MARKER')), JSON.stringify(resumedEvents));
+  assert(!resumedEvents.some(event => event.type === 'interaction' && event.interaction.kind === 'command'));
+  assert.equal((await fetch(`${origin}/api/agent/sessions/${codingSession}`, { method: 'DELETE' })).status, 204);
+  await assert.rejects((await import('node:fs/promises')).stat(join(dataDir, 'chats', codingSession, 'workspace')), { code: 'ENOENT' });
+
   const closed = await fetch(`${origin}/api/agent/sessions/${session}`, { method: 'DELETE' });
   assert.equal(closed.status, 204);
   assert.equal((await fetch(`${origin}/api/agent/sessions/${session}`)).status, 404);
@@ -161,7 +262,7 @@ try {
 
   const blocked = await fetch(`${origin}/api/agent/status`, { headers: { Origin: 'https://example.invalid' } });
   assert.equal(blocked.status, 403);
-  console.log('Passed: rename and delete, live steering, pinned reads, restart recovery, thread resumption, cancellation, and off-origin rejection.');
+  console.log('Passed: coding commands and streamed output, isolated diff and patch, full host access across restart, chat recovery, steering, deletion, and off-origin rejection.');
 } finally {
   fixture.closeAllConnections();
   fixture.close();
@@ -170,4 +271,5 @@ try {
     await once(gateway, 'close');
   }
   await rm(repository, { recursive: true, force: true });
+  await rm(dataDir, { recursive: true, force: true });
 }

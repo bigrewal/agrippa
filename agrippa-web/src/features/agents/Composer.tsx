@@ -16,6 +16,12 @@ interface ComposerProps {
   running: boolean;
   stopping: boolean;
   steering: boolean;
+  mode: 'ask' | 'code';
+  onModeChange: (mode: 'ask' | 'code') => void;
+  modeLocked: boolean;
+  validating: boolean;
+  inline?: boolean;
+  onCancel?: () => void;
 }
 
 function effortLabel(effort: string) {
@@ -25,12 +31,13 @@ function effortLabel(effort: string) {
 
 export function Composer({
   text, onTextChange, onSend, onStop, model, models, onModelChange, homeModelId,
-  effort, onEffortChange, running, stopping, steering,
+  effort, onEffortChange, running, stopping, steering, mode, onModeChange, modeLocked, validating, inline = false, onCancel,
 }: ComposerProps) {
   const [open, setOpen] = useState(false);
   const [showEfforts, setShowEfforts] = useState(false);
   const pickerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const textRef = useRef<HTMLTextAreaElement>(null);
   const available = (choice: AgentModel) => !homeModelId || (choice.switchableFrom?.includes(homeModelId) ?? choice.id === homeModelId);
 
   useEffect(() => {
@@ -64,26 +71,37 @@ export function Composer({
     if (running) { setOpen(false); setShowEfforts(false); }
   }, [running]);
 
+  useEffect(() => {
+    if (!inline || !textRef.current) return;
+    textRef.current.style.height = 'auto';
+    textRef.current.style.height = `${Math.min(textRef.current.scrollHeight, 220)}px`;
+  }, [inline, text]);
+
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === 'Escape' && inline && !running) { event.preventDefault(); onCancel?.(); return; }
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      if (model && text.trim() && !steering && !stopping) onSend();
+      if (model && text.trim() && !steering && !stopping && !validating) onSend();
     }
   }
 
   return (
-    <div className="composer">
+    <div className={`composer ${inline ? 'inline-composer' : ''}`}>
       <textarea
-        id="prompt"
-        aria-label="Message Agrippa"
+        ref={textRef}
+        id={inline ? undefined : 'prompt'}
+        aria-label={inline ? 'Edit message' : 'Message Agrippa'}
+        autoFocus={inline}
+        rows={inline ? 1 : undefined}
         placeholder={running ? 'Send guidance to the agent…' : 'Ask about your repository'}
         maxLength={8000}
+        disabled={validating || (inline && running)}
         value={text}
         onChange={event => onTextChange(event.target.value)}
         onKeyDown={handleKeyDown}
       />
       <div className="controls">
-        <span className="model">Ask</span>
+        {!inline && <select className="mode-select" aria-label="Agent mode" value={mode} disabled={modeLocked || running || validating} onChange={event => onModeChange(event.target.value as 'ask' | 'code')}><option value="ask">Ask</option><option value="code">Code</option></select>}
         <div className="controls-right">
           {model && (
             <div className="model-picker" ref={pickerRef}>
@@ -138,13 +156,13 @@ export function Composer({
               )}
             </div>
           )}
-          {running ? (
+          {inline ? <button className="send" aria-label="Send edited message" disabled={!model || !text.trim() || validating || running} onClick={onSend}><Icon name="arrow" /></button> : running ? (
             <>
               {text.trim() && <button className="send" aria-label="Send guidance" disabled={steering || stopping} onClick={onSend}><Icon name="arrow" /></button>}
               <button className="send stop-run" aria-label="Stop run" disabled={stopping} onClick={onStop}>■</button>
             </>
           ) : (
-            <button className="send" aria-label="Send message" disabled={!model || !text.trim()} onClick={onSend}>
+            <button className="send" aria-label="Send message" disabled={!model || !text.trim() || validating} onClick={onSend}>
               <Icon name="arrow" />
             </button>
           )}
