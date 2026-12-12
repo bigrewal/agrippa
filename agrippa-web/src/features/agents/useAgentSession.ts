@@ -162,6 +162,8 @@ export function useAgentSession() {
         } else if (event.type === 'interaction_resolved') {
           setInteractions(previous => previous.filter(item => item.id !== event.interactionId));
           setMessages(previous => previous.some(item => item.id === `interaction:${event.interactionId}`) ? previous : [...previous, { id: `interaction:${event.interactionId}`, runId: requestId, role: 'interaction', text: interactionText(event) }]);
+        } else if (event.type === 'jira_draft') {
+          setActivity('Ticket draft ready for review.');
         } else if (event.type === 'tool' || event.type === 'tool_output' || event.type === 'thinking_delta' || event.type === 'thinking_done') {
           setMessages(previous => updateActivity(previous, requestId, event));
         } else if (event.type === 'steer') {

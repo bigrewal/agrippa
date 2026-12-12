@@ -50,7 +50,13 @@ export function createBedrockFixture() {
     const questionTool = declarations.flatMap(tool => tool.tools
       ? tool.tools.map(child => ({ ...child, namespace: tool.name }))
       : [tool]).find(tool => tool.name === 'request_user_input');
-    if (!toolResult && questionTool && prompt.includes('interactive question fixture')) {
+    const jiraTool = declarations.flatMap(tool => tool.tools
+      ? tool.tools.map(child => ({ ...child, namespace: tool.name }))
+      : [tool]).find(tool => tool.name === 'draft_jira_ticket');
+    if (!toolResult && jiraTool && prompt.includes('jira ticket fixture')) {
+      emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'jira-fixture', name: jiraTool.name, namespace: jiraTool.namespace,
+        arguments: JSON.stringify({ summary: 'Investigate fixture', description: 'Context from README.\n\nAcceptance criteria:\n- Confirm the marker.', projectKey:'ENG', issueType:'Task' }) } });
+    } else if (!toolResult && questionTool && prompt.includes('interactive question fixture')) {
       emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'question-fixture', name: questionTool.name, namespace: questionTool.namespace,
         arguments: JSON.stringify({ questions: [{ id: 'style', header: 'Style', question: 'Which style?', options: [{ label: 'Minimal', description: 'Simple' }, { label: 'Detailed', description: 'More' }] }] }) } });
     } else if (!toolResult && execCommand && prompt.includes('interactive approval fixture')) {

@@ -3,13 +3,15 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useNavigate, useParams } from 'react-router';
 import { Icon } from '../components/Icon';
+import eutelsatLogo from '../assets/eutelsat.svg';
 import { Composer } from '../features/agents/Composer';
 import { InteractionCard } from '../features/agents/InteractionCard';
 import { useAgentSession } from '../features/agents/useAgentSession';
 import { groupTurns, type ActivityEntry, type Message } from '../features/agents/timeline';
-import { applyWorkspaceChanges, getWorkspaceDiff } from '../api/agent';
+import { applyWorkspaceChanges, getJira, getWorkspaceDiff, type JiraDraft, type JiraState } from '../api/agent';
 import { ChangeReview, ChangesCard } from '../features/agents/ChangeReview';
 import { parseDiff } from '../features/agents/diff';
+import { JiraDraftCard, JiraReview, JiraTicketsPage } from '../features/jira/JiraTickets';
 
 const navigation = [
   { path: '/', icon: 'chat', label: 'New chat' },
@@ -27,6 +29,7 @@ const pages: Record<string, [string, string, string, string]> = {
 const suggestions = [
   { icon: 'code', title: 'Explore the repository', description: 'Find the main entry points', prompt: 'What are the main entry points in this repository? Cite the relevant files.' },
   { icon: 'plan', title: 'Understand the architecture', description: 'See how the main pieces fit together', prompt: 'Explain this repository’s architecture and cite the files that show how it works.' },
+  { icon: 'ticket', title: 'Draft a Jira ticket', description: 'Turn an idea into a reviewable ticket', prompt: 'Help me draft a Jira ticket. Ask what I want to accomplish, inspect the repository if useful, then prepare a draft for my review.' },
 ];
 
 export function Workspace() {
@@ -50,6 +53,9 @@ export function Workspace() {
   const [appliedVersion, setAppliedVersion] = useState('');
   const [confirmApply, setConfirmApply] = useState<string | null>(null);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
+  const [jira, setJira] = useState<JiraState | null>(null);
+  const [jiraLoading, setJiraLoading] = useState(true);
+  const [selectedTicket, setSelectedTicket] = useState<JiraDraft | null>(null);
   const reviewVersion = useRef(0);
   const reviewRequest = useRef(0);
   const session = useAgentSession();
@@ -57,6 +63,18 @@ export function Workspace() {
   const page = section && Object.hasOwn(pages, section) ? pages[section] : undefined;
   const files = parseDiff(review?.diff ?? '');
   const turns = groupTurns(messages);
+
+  async function refreshJira(): Promise<JiraState | null> {
+    try { const result = await getJira(); setJira(result); return result; }
+    catch { return null; }
+    finally { setJiraLoading(false); }
+  }
+  useEffect(() => {
+    void refreshJira();
+    if (!running) return;
+    const timer = window.setInterval(() => void refreshJira(), 2000);
+    return () => window.clearInterval(timer);
+  }, [running, session.selectedId, section]);
 
   useEffect(() => { reviewVersion.current++; reviewRequest.current++; setReview(null); setReviewLoading(false); setReviewError(''); setReviewOpen(false); setAppliedVersion(''); setConfirmApply(null); setFocusedPath(null); }, [session.selectedId]);
   useEffect(() => { setEditingMessage(null); }, [session.selectedId]);
@@ -154,7 +172,7 @@ export function Workspace() {
 
   return <div className={`app ${sidebar ? 'sidebar-toggled' : ''}`}>
     <aside className={`sidebar ${sidebar ? 'open' : ''}`}>
-      <div className="top"><div className="brand"><span className="brandmark">A</span></div><div className="topbuttons">
+      <div className="top"><div className="brand"><img className="brandmark" src={eutelsatLogo} alt="Eutelsat" /></div><div className="topbuttons">
         <button className="iconbtn" aria-label="Toggle sidebar" onClick={() => setSidebar(!sidebar)}><Icon name="panel" /></button>
         <button className="iconbtn" aria-label="Search" onClick={() => setSearch(true)}><Icon name="search" /></button>
       </div></div>
@@ -173,7 +191,7 @@ export function Workspace() {
     </aside>
     <main className={`main ${reviewOpen ? 'review-open' : ''}`}>
       <header className="header"><div className="row"><button className="iconbtn mobile-toggle" aria-label="Open sidebar" onClick={() => setSidebar(!sidebar)}><Icon name="panel" /></button><span className="header-title">{page ? page[0] : messages.length ? 'Agent session' : ''}</span></div><div className="header-actions"><span className="preview">Preview</span></div></header>
-      {section && !page ? <div className="view"><h1>Page not found</h1><button onClick={() => visit('/')}>Go to new chat</button></div> : page ? <div className="view"><h1>{page[0]}</h1><p>{page[1]}</p><div className="empty-card"><h2>{page[2]}</h2><p>{page[3]}</p></div></div> : messages.length ? (
+      {section && !page ? <div className="view"><h1>Page not found</h1><button onClick={() => visit('/')}>Go to new chat</button></div> : section === 'tickets' ? <JiraTicketsPage jira={jira} loading={jiraLoading} onOpen={setSelectedTicket} /> : page ? <div className="view"><h1>{page[0]}</h1><p>{page[1]}</p><div className="empty-card"><h2>{page[2]}</h2><p>{page[3]}</p></div></div> : messages.length ? (
         <div className="chat">
           <div className="messages" aria-label="Conversation">
             {turns.map((turn, index) => <div key={turn.id}>
@@ -193,6 +211,7 @@ export function Workspace() {
           </div>
           {session.activity && !session.interactions.length && <p className="status" role="status">{session.activity}</p>}
           {session.error && <p className="notice" role="alert">{session.error}</p>}
+          <JiraDraftCard drafts={jira?.drafts.filter(draft => draft.sessionId === session.selectedId) ?? []} onOpen={setSelectedTicket} />
           {session.mode === 'code' && <ChangesCard files={files} onReview={openReview} />}
           {session.mode === 'code' && !files.length && <div className="workspace-review"><button className="review-button" onClick={() => openReview()}>Review changes</button></div>}
           {session.interactions.map(interaction => <InteractionCard key={interaction.id} interaction={interaction} responding={session.responding} onRespond={answer => void session.respond(interaction.id, answer)} />)}
@@ -227,6 +246,7 @@ export function Workspace() {
       {reviewOpen && session.mode === 'code' && session.selectedId && <ChangeReview files={files} running={running} loading={reviewLoading} error={reviewError} applied={!!appliedVersion && (!files.length || appliedVersion === review?.version)} applying={applying} onApply={() => { if (review) setConfirmApply(review.version); }} onClose={() => setReviewOpen(false)} onRefresh={() => void refreshChanges(true)} sessionId={session.selectedId} focusedPath={focusedPath} />}
     </main>
 
+    {selectedTicket && <JiraReview key={selectedTicket.id} selected={selectedTicket} jira={jira} running={running && session.selectedId === selectedTicket.sessionId} onClose={() => setSelectedTicket(null)} onChanged={refreshJira} />}
     {confirmApply && <div className="scrim" onClick={() => { if (!applying) setConfirmApply(null); }}><div className="dialog chat-dialog" role="dialog" aria-modal="true" aria-labelledby="apply-title" onClick={event => event.stopPropagation()}><h2 id="apply-title">Apply changes?</h2><p>Apply the reviewed changes to {session.repositoryPath}? Changes that conflict with the current repository will not be applied.</p><div className="chat-dialog-actions"><button disabled={applying} onClick={() => setConfirmApply(null)}>Cancel</button><button className="primary-action" disabled={applying || running} onClick={() => void applyChanges()}>{applying ? 'Applying…' : 'Apply changes'}</button></div></div></div>}
     {search && <div className="scrim" onClick={() => setSearch(false)}><div className="dialog" role="dialog" aria-label="Search sessions" onClick={event => event.stopPropagation()}><input autoFocus placeholder="Search sessions" aria-label="Search sessions" /><p>Search will be available when session history is connected.</p><button onClick={() => setSearch(false)}>Close</button></div></div>}
     {chatDialog && <div className="scrim" onClick={() => { if (!chatSaving) setChatDialog(null); }}><div className="dialog chat-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-dialog-title" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape' && !chatSaving) setChatDialog(null); }}>

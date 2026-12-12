@@ -24,6 +24,13 @@ export interface AgentInteraction {
   isBlocking?: boolean;
 }
 
+export interface JiraDraft {
+  id: string; sessionId: string; runId: string; projectKey: string; issueType: string; summary: string; description: string;
+  state: 'draft' | 'creating' | 'created' | 'uncertain'; version: string; createdAt: string; chatTitle?: string;
+  issue?: { key: string; url: string }; error?: string | null;
+}
+export interface JiraState { configured: boolean; site: string | null; drafts: JiraDraft[] }
+
 export type AgentEvent =
   | { type: 'status'; message: string }
   | { type: 'delta' | 'message'; itemId: string; text: string }
@@ -34,6 +41,7 @@ export type AgentEvent =
   | { type: 'tool_output'; itemId: string; text: string }
   | { type: 'interaction'; interaction: AgentInteraction }
   | { type: 'interaction_resolved'; interactionId: string; outcome: string; summary?: { question: string; answer: string }[] }
+  | { type: 'jira_draft'; draft: JiraDraft }
   | { type: 'done'; status: 'completed' | 'interrupted' | 'failed'; message?: string };
 
 export interface SavedChatSummary {
@@ -56,6 +64,27 @@ export async function getAgentSession(id: string): Promise<SavedChat> {
   const response = await fetch(`/api/agent/sessions/${id}`);
   if (!response.ok) throw new Error('Could not load this chat.');
   return response.json();
+}
+
+export async function getJira(): Promise<JiraState> {
+  const response = await fetch('/api/agent/jira');
+  if (!response.ok) throw new Error('Could not load Jira drafts.');
+  return response.json();
+}
+export async function updateJiraDraft(draft: JiraDraft, changes: Pick<JiraDraft, 'projectKey' | 'issueType' | 'summary' | 'description'>): Promise<JiraDraft> {
+  const response = await fetch(`/api/agent/jira/drafts/${draft.sessionId}/${draft.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...changes, version: draft.version }) });
+  if (!response.ok) { const result = await response.json().catch(() => null); throw new Error(result?.error || 'Could not save the draft.'); }
+  return (await response.json()).draft;
+}
+export async function createJiraIssue(draft: JiraDraft): Promise<JiraDraft> {
+  const response = await fetch(`/api/agent/jira/drafts/${draft.sessionId}/${draft.id}/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: draft.version }) });
+  if (!response.ok) { const result = await response.json().catch(() => null); throw new Error(result?.error || 'Could not create the Jira issue.'); }
+  return (await response.json()).draft;
+}
+export async function reconcileJiraDraft(draft: JiraDraft, resolution: 'not-created' | 'created', issueKey?: string): Promise<JiraDraft> {
+  const response = await fetch(`/api/agent/jira/drafts/${draft.sessionId}/${draft.id}/resolve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: draft.version, resolution, issueKey }) });
+  if (!response.ok) { const result = await response.json().catch(() => null); throw new Error(result?.error || 'Could not update the ticket.'); }
+  return (await response.json()).draft;
 }
 
 export async function getWorkspaceDiff(id: string): Promise<{ diff: string; version: string }> {

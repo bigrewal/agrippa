@@ -80,6 +80,20 @@ try {
   assert(first.some(event => event.type === 'tool' && event.itemId === startedTool.itemId && event.status === 'completed'), JSON.stringify(first));
   assert.equal(first.at(-1).status, 'completed');
 
+  const jiraEvents = await turn('Run the jira ticket fixture.', true);
+  const proposed = jiraEvents.find(event => event.type === 'jira_draft')?.draft;
+  assert(proposed, JSON.stringify(jiraEvents));
+  assert.equal(proposed.summary, 'Investigate fixture');
+  const jiraState = await (await fetch(`${origin}/api/agent/jira`)).json();
+  assert.equal(jiraState.configured, false);
+  assert(jiraState.drafts.some(draft => draft.id === proposed.id));
+  const jiraUrl = `${origin}/api/agent/jira/drafts/${session}/${proposed.id}`;
+  assert.equal((await fetch(`${jiraUrl}/create`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({version:proposed.version}) })).status, 409);
+  const updateDraft = (version, summary) => fetch(jiraUrl, { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ ...proposed, version, summary }) });
+  assert.equal((await updateDraft('stale', 'Revised ticket')).status, 400);
+  const savedDraft = await (await updateDraft(proposed.version, 'Revised ticket')).json();
+  assert.equal(savedDraft.draft.summary, 'Revised ticket');
+
   const questionRequestId = randomUUID();
   const questionResponse = await post('turns', { requestId: questionRequestId, prompt: 'Run the interactive question fixture.', followup: true, modelId: model.id });
   const questionReader = questionResponse.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -228,6 +242,10 @@ try {
   assert.equal(codingEdit.status, 200, await codingEdit.clone().text());
   assert.equal((await codingEdit.text()).trim().split('\n').map(JSON.parse).at(-1).status, 'completed');
   assert((await (await fetch(`${origin}/api/agent/sessions/${codingSession}/diff`)).json()).diff.includes('CODING_FIXTURE_CHANGE'));
+  const codingJira = await fetch(`${origin}/api/agent/sessions/${codingSession}/turns`, { method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({ requestId:randomUUID(), prompt:'Run the jira ticket fixture.', followup:true, modelId:model.id, effort:'low' }), signal:AbortSignal.timeout(25_000) });
+  assert.equal(codingJira.status, 200);
+  assert((await codingJira.text()).trim().split('\n').map(JSON.parse).some(event => event.type === 'jira_draft'));
   fixture.probePath = join(dataDir, 'private-probe');
   await writeFile(fixture.probePath, 'SYNTHETIC_PRIVATE_MARKER\n');
   const probe = async () => {

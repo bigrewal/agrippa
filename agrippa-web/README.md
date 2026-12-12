@@ -25,6 +25,24 @@ npm run agent
 
 For direct providers, the gateway uses the exported key if present, otherwise it reads the selected key from `AGRIPPA_PROVIDER_ENV_FILE` without executing the file. For Bedrock, use `AGRIPPA_MODEL_PROVIDER=bedrock` and set `AWS_REGION` for the selected model. Existing `AGRIPPA_BEDROCK_MODEL` settings still work for Bedrock.
 
+## Jira Cloud drafts
+
+In a **new chat**, ask Agrippa to draft a Jira ticket. Codex can inspect the repository and call Agrippa's `draft_jira_ticket` tool. The draft appears in the conversation and under **Tickets**, where it can be reviewed and edited. Saving a draft does not contact Jira. The user must select **Create in Jira** on the reviewed draft to submit it.
+
+To create issues against Jira Cloud, provide these environment variables to the local gateway before starting it:
+
+```sh
+export AGRIPPA_JIRA_BASE_URL='https://your-site.atlassian.net'
+export AGRIPPA_JIRA_EMAIL='your-email@example.com'
+export AGRIPPA_JIRA_API_TOKEN='your-jira-api-token'
+export AGRIPPA_JIRA_PROJECT='PROJECT' # optional default
+export AGRIPPA_JIRA_ISSUE_TYPE='Task'  # optional default
+```
+
+Use an Atlassian API token belonging to an account with access to the target project. Do not commit credentials. Jira configuration is read at gateway startup; restart it after changing these variables. Drafting works without Jira credentials. This preview supports the project, issue type, summary and description fields; Jira projects with other required fields can reject creation. If the gateway cannot determine whether Jira created a ticket, the draft is marked **Check Jira** and cannot be resubmitted automatically. After checking Jira, you can link the existing issue or explicitly allow a retry.
+
+The Jira variables are removed from Codex's inherited environment, but coding mode has full host access and is not a security boundary. A production AWS deployment needs isolated workers, per-user authentication and a separate credential/write service to enforce approval. The Jira Cloud REST v3 API uses [Atlassian Document Format](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-post) for descriptions.
+
 Models and reasoning effort can change between turns. Codex's native xAI and Anthropic models can be selected in an existing chat when both providers are configured; switching to Bedrock requires starting the chat on Bedrock. The selected provider receives the conversation context and repository content the agent reads. This requires a Codex build with cross-provider routing support.
 
 In a second terminal, run `npm run dev` and open the local URL Vite prints. The gateway listens on loopback and Vite proxies the browser requests. Agrippa snapshots the configured repository's current HEAD at gateway startup; each chat retains its original revision, and the agent can list and read regular text files from that commit.

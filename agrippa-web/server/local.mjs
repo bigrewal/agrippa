@@ -9,6 +9,7 @@ import { loadProviders } from './provider.mjs';
 import { openRepository, repositoryTools } from './repository.mjs';
 import { SessionStore } from './session-store.mjs';
 import { applyWorkspaceDiff, createCodingWorkspace, diffVersion, repositoryRoot, workspaceDiff } from './coding-workspace.mjs';
+import { createIssue, jiraConfig, jiraDraftTool, JiraDrafts } from './jira.mjs';
 const env = process.env;
 const repository = resolve(env.AGRIPPA_REPO_DIR || '.');
 const binary = env.AGRIPPA_CODEX_BIN;
@@ -19,12 +20,15 @@ const defaultModelId = choiceId(providers[0], providers[0].model);
 const root = await mkdtemp(join(tmpdir(), 'agrippa-'));
 const dataRoot = resolve(env.AGRIPPA_DATA_DIR || join(homedir(), '.agrippa', 'web', createHash('sha256').update(repository).digest('hex').slice(0, 20)));
 const store = new SessionStore(join(dataRoot, 'chats'));
+const jira = jiraConfig(env);
+const jiraDrafts = new JiraDrafts(store, { projectKey: env.AGRIPPA_JIRA_PROJECT, issueType: env.AGRIPPA_JIRA_ISSUE_TYPE });
 const workspace = join(dataRoot, 'workspace');
 const sessions = new Map();
 const deleting = new Set();
 const creating = new Set();
 const applying = new Set();
 const editing = new Set();
+const jiraBusy = new Set();
 const MAX_SESSIONS = 12;
 const IDLE_MS = 30 * 60_000;
 const TURN_MS = 3 * 60_000;
@@ -37,6 +41,9 @@ try {
   await access(binary);
   await mkdir(workspace, { recursive: true, mode: 0o700 });
   snapshot = await openRepository(repository);
+  for (const chat of store.list()) for (const draft of jiraDrafts.list(chat.id)) {
+    if (draft.state === 'creating') jiraDrafts.transition(draft, { state: 'uncertain', error: 'The gateway stopped before Jira confirmed the result. Check Jira before trying again.' });
+  }
   await Promise.all(providers.map(loadCatalog));
 } catch (error) {
   await rm(root, { recursive: true, force: true });
@@ -45,6 +52,10 @@ try {
 
 function choiceId(provider, model) {
   return `${provider.id}:${model}`;
+}
+
+function withoutJiraEnvironment(environment) {
+  return Object.fromEntries(Object.entries(environment).filter(([key]) => !key.startsWith('AGRIPPA_JIRA_')));
 }
 
 async function prepareCodexHome(provider, model, configuredProviders = [provider], persistentHome, coding = false, cwd) {
@@ -88,7 +99,7 @@ ${configuredProviders.map(item => item.overrides).filter(Boolean).join('\n')}
 async function loadCatalog(provider) {
   const codexHome = await prepareCodexHome(provider, provider.model);
   const connection = new CodexConnection({
-    binary, cwd: workspace, codexHome, environment: provider.environment,
+    binary, cwd: workspace, codexHome, environment: withoutJiraEnvironment(provider.environment),
     onEvent() {},
     onClose: () => { void rm(codexHome, { recursive: true, force: true }).catch(console.error); },
   });
@@ -130,7 +141,7 @@ async function startSession(session, id) {
     try { await access(join(cwd, '.git')); } catch { throw new Error('This coding workspace is missing. Its changes cannot be recovered automatically.'); }
   }
   const codexHome = await prepareCodexHome(provider, model, providers, join(store.dir(id), 'codex'), coding, cwd);
-  const environment = { ...provider.environment };
+  const environment = withoutJiraEnvironment(provider.environment);
   for (const configured of providers) {
     for (const key of ['XAI_API_KEY', 'ANTHROPIC_API_KEY']) {
       if (configured.environment[key]) environment[key] = configured.environment[key];
@@ -146,6 +157,11 @@ async function startSession(session, id) {
         throw new Error('Repository tools require an active turn.');
       }
       if (++run.toolCalls > 40) throw new Error('This turn has reached the repository tool limit.');
+      if (tool === 'draft_jira_ticket') {
+        const draft = jiraDrafts.create(id, run.requestId, args);
+        run.emit({ type: 'jira_draft', draft });
+        return `Ticket draft saved for user review (draft ${draft.id}). No Jira issue has been created. The user can review, edit and create it in Agrippa.`;
+      }
       run.emit({ type: 'status', message: 'Inspecting the repository…' });
       return session.snapshot.call(tool, args);
     },
@@ -159,10 +175,12 @@ async function startSession(session, id) {
   const instructions = coding
     ? 'Work in the isolated repository workspace. Inspect files, implement the user’s request, and run appropriate checks. Do not commit, push, or modify the original repository. Explain your changes and test results.'
     : 'Answer questions about the configured Git snapshot. Use the repository tools to list and read files and cite paths. Keep workspace actions read-only.';
+  const jiraInstructions = ' When the user asks to create or draft a Jira ticket, investigate relevant repository context when useful, then use draft_jira_ticket. It creates only a draft for user review, not a Jira issue. Never claim that an issue was created until the user creates it in Agrippa.';
   const result = session.threadId
-    ? await session.connection.request('thread/resume', { threadId: session.threadId, cwd, modelProvider, model, approvalPolicy: 'on-request', developerInstructions: instructions, excludeTurns: true, ...(coding ? { environments: [{ environmentId: 'local', cwd }] } : {}) })
+    ? await session.connection.request('thread/resume', { threadId: session.threadId, cwd, modelProvider, model, approvalPolicy: 'on-request', developerInstructions: instructions + jiraInstructions, excludeTurns: true, ...(coding ? { environments: [{ environmentId: 'local', cwd }] } : {}) })
     : await session.connection.request('thread/start', { cwd, modelProvider, model, approvalPolicy: 'on-request', ephemeral: false,
-      ...(coding ? { environments: [{ environmentId: 'local', cwd }] } : { dynamicTools: repositoryTools, environments: [] }), developerInstructions: instructions });
+      dynamicTools: coding ? [jiraDraftTool] : [...repositoryTools, jiraDraftTool],
+      ...(coding ? { environments: [{ environmentId: 'local', cwd }] } : { environments: [] }), developerInstructions: instructions + jiraInstructions });
   if (result.modelProvider !== modelProvider || result.model !== model) {
     throw new Error('The Codex worker did not select the configured provider and model.');
   }
@@ -379,6 +397,52 @@ const server = createServer(async (request, response) => {
     const chats = store.list().map(chat => sessions.get(chat.id)?.run ? chat : store.recover(chat));
     return json(response, 200, { sessions: chats.map(({ id, title, updatedAt, modelId, homeModelId, effort, mode, repositoryPath }) => ({ id, title, updatedAt, modelId, homeModelId, effort, mode: mode || 'ask', repositoryPath })) });
   }
+  if (request.method === 'GET' && request.url === '/api/agent/jira') {
+    const drafts = store.list().flatMap(chat => jiraDrafts.list(chat.id).map(draft => ({ ...draft, chatTitle: chat.title })));
+    return json(response, 200, { configured: !!jira, site: jira?.base ?? null, drafts: drafts.sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
+  }
+  const jiraMatch = /^\/api\/agent\/jira\/drafts\/([^/]+)\/([^/]+)(?:\/(create|resolve))?$/.exec(request.url || '');
+  if (jiraMatch) {
+    const [, chatId, draftId, action] = jiraMatch;
+    if (!uuid.test(chatId) || !uuid.test(draftId) || !store.get(chatId)) return json(response, 404, { error: 'Draft not found.' });
+    if (jiraBusy.has(chatId) || deleting.has(chatId) || editing.has(chatId)) return json(response, 409, { error: 'This chat is busy. Please try again.' });
+    if ((request.method === 'PATCH' && !action) || (request.method === 'POST' && (action === 'create' || action === 'resolve'))) {
+      const data = await body(request);
+      if (jiraBusy.has(chatId) || deleting.has(chatId) || editing.has(chatId) || sessions.get(chatId)?.run) return json(response, 409, { error: 'Wait for the active run to finish before reviewing this ticket.' });
+      jiraBusy.add(chatId);
+      try {
+        const draft = jiraDrafts.get(chatId, draftId);
+        if (!draft) return json(response, 404, { error: 'Draft not found.' });
+        if (request.method === 'PATCH') return json(response, 200, { draft: jiraDrafts.update(chatId, draftId, data, data?.version) });
+        if (action === 'resolve') {
+          if (draft.state !== 'uncertain' || data?.version !== draft.version) return json(response, 409, { error: 'This draft no longer needs reconciliation.' });
+          if (data.resolution === 'not-created') return json(response, 200, { draft: jiraDrafts.transition(draft, { state: 'draft', error: null }) });
+          if (data.resolution === 'created' && jira && typeof data.issueKey === 'string' && /^[A-Z][A-Z0-9_]*-\d+$/i.test(data.issueKey) && data.issueKey.toUpperCase().startsWith(`${draft.projectKey}-`)) {
+            const key = data.issueKey.toUpperCase();
+            return json(response, 200, { draft: jiraDrafts.transition(draft, { state: 'created', issue: { key, url: `${jira.base}/browse/${encodeURIComponent(key)}` }, error: null }) });
+          }
+          return json(response, 400, { error: 'Enter a valid issue key in the draft’s Jira project.' });
+        }
+        if (draft.state !== 'draft') return json(response, 409, { error: 'This draft has already been submitted or needs reconciliation.' });
+        if (data?.version !== draft.version) return json(response, 409, { error: 'The draft changed since it was reviewed. Review it again.' });
+        if (!jira) return json(response, 409, { error: 'Jira is not configured on the gateway.' });
+        if (!draft.projectKey) return json(response, 400, { error: 'Enter a Jira project key before creating the ticket.' });
+        const creatingDraft = jiraDrafts.transition(draft, { state: 'creating', error: null });
+        let issue;
+        try {
+          issue = await createIssue(jira, creatingDraft);
+        } catch (error) {
+          const state = error.uncertain ? 'uncertain' : 'draft';
+          const updated = jiraDrafts.transition(creatingDraft, { state, error: error.message });
+          return json(response, error.uncertain ? 502 : 400, { error: error.message, draft: updated });
+        }
+        try { return json(response, 200, { draft: jiraDrafts.transition(creatingDraft, { state: 'created', issue, createdIssueAt: new Date().toISOString() }) }); }
+        catch { return json(response, 500, { error: 'Jira created the ticket but Agrippa could not save the result. Check Jira before trying again.' }); }
+      } catch (error) { return json(response, 400, { error: error.message }); }
+      finally { jiraBusy.delete(chatId); }
+    }
+    return json(response, 404, { error: 'Unknown Jira endpoint.' });
+  }
   if (request.method === 'POST' && request.url === '/api/agent/repositories/validate') {
     const data = await body(request);
     try {
@@ -415,7 +479,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === 'DELETE' && !operation) {
     if (!store.get(id)) return json(response, 404, { error: 'Chat not found.' });
-    if (session?.run || session?.pendingSteers) return json(response, 409, { error: 'Wait for the active run to finish before deleting this chat.' });
+    if (session?.run || session?.pendingSteers || jiraBusy.has(id)) return json(response, 409, { error: 'Wait for the active operation to finish before deleting this chat.' });
     deleting.add(id);
     try {
       sessions.delete(id);
@@ -463,6 +527,7 @@ const server = createServer(async (request, response) => {
   if (deleting.has(id)) return json(response, 409, { error: 'This chat is being deleted.' });
   if (applying.has(id)) return json(response, 409, { error: 'Changes are being applied. Please wait.' });
   if (editing.has(id)) return json(response, 409, { error: 'This chat is being edited. Please wait.' });
+  if (jiraBusy.has(id)) return json(response, 409, { error: 'A Jira operation is in progress. Please wait.' });
   if (operation === 'apply') {
     const metadata = store.get(id);
     if (!metadata) return json(response, 404, { error: 'Chat not found.' });
