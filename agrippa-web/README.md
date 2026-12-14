@@ -2,6 +2,8 @@
 
 The frontend uses React, TypeScript, Vite and React Router. Run `npm ci` to install dependencies. `npm run build` checks types and writes static assets to `dist/`.
 
+See the [ISE-agrippa capability comparison and implementation guides](docs/capability-gaps/README.md) for features to port to this workspace.
+
 ## Local repository questions
 
 Build the Agrippa-compatible Codex fork with `cargo build --locked --bin codex` from its `codex-rs` directory. Set `AGRIPPA_MODEL_PROVIDER` for the default provider and `AGRIPPA_MODEL` to override its default model. To make several providers available in the picker, list them in `AGRIPPA_MODEL_PROVIDERS`, including the default provider.
