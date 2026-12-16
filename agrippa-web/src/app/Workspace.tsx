@@ -8,7 +8,7 @@ import { Composer } from '../features/agents/Composer';
 import { InteractionCard } from '../features/agents/InteractionCard';
 import { useAgentSession } from '../features/agents/useAgentSession';
 import { groupTurns, type ActivityEntry, type Message } from '../features/agents/timeline';
-import { applyWorkspaceChanges, getJira, getWorkspaceDiff, type JiraDraft, type JiraState } from '../api/agent';
+import { applyWorkspaceChanges, getJira, getWorkspaceDiff, type ImageAttachment, type JiraDraft, type JiraState } from '../api/agent';
 import { ChangeReview, ChangesCard } from '../features/agents/ChangeReview';
 import { parseDiff } from '../features/agents/diff';
 import { JiraDraftCard, JiraReview, JiraTicketsPage } from '../features/jira/JiraTickets';
@@ -36,10 +36,23 @@ export function Workspace() {
   const { section } = useParams();
   const navigate = useNavigate();
   const [sidebar, setSidebar] = useState(false);
+  const repositoryPickerRef = useRef<HTMLDetailsElement>(null);
   const [search, setSearch] = useState(false);
   const [text, setText] = useState('');
+  const [images, setImages] = useState<ImageAttachment[]>([]);
+  const [imageError, setImageError] = useState('');
+  const [attaching, setAttaching] = useState(false);
   const [editingMessage, setEditingMessage] = useState<{ id: string; text: string } | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    function dismissRepositoryPicker(event: PointerEvent) {
+      if (repositoryPickerRef.current && !repositoryPickerRef.current.contains(event.target as Node)) {
+        repositoryPickerRef.current.open = false;
+      }
+    }
+    document.addEventListener('pointerdown', dismissRepositoryPicker);
+    return () => document.removeEventListener('pointerdown', dismissRepositoryPicker);
+  }, []);
   const [chatMenu, setChatMenu] = useState<string | null>(null);
   const [chatDialog, setChatDialog] = useState<{ action: 'rename' | 'delete'; id: string; title: string; mode?: 'ask' | 'code' } | null>(null);
   const [chatName, setChatName] = useState('');
@@ -141,6 +154,8 @@ export function Workspace() {
     if (newChat) {
       session.reset();
       setText('');
+      setImages([]);
+      setImageError('');
     }
     setSidebar(false);
     navigate(path);
@@ -148,14 +163,39 @@ export function Workspace() {
 
   async function send() {
     const prompt = text.trim();
-    if (!prompt || !session.model) return;
+    if ((!prompt && !images.length) || !session.model) return;
     if (running) {
       if (await session.steer(prompt)) setText(current => current.trim() === prompt ? '' : current);
       return;
     }
     if (!await session.prepareRepository()) return;
-    setText('');
-    void session.send(prompt);
+    const sentImages = images;
+    void session.send(prompt, undefined, () => {
+      setText(current => current.trim() === prompt ? '' : current);
+      setImages(current => current === sentImages ? [] : current);
+      setImageError('');
+    }, sentImages);
+  }
+
+  async function attachImages(files: File[]) {
+    if (attaching) return;
+    const selected = Array.from(files);
+    if (images.length + selected.length > 4) { setImageError('Attach up to four images.'); return; }
+    if (selected.some(file => !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) || file.size > 2 * 1024 * 1024 || !file.size)) {
+      setImageError('Choose PNG, JPEG, WebP or GIF images up to 2 MB each.'); return;
+    }
+    setAttaching(true);
+    try {
+      const loaded = await Promise.all(selected.map(file => new Promise<ImageAttachment>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => typeof reader.result === 'string' ? resolve({ name: file.name, url: reader.result }) : reject(new Error('Could not read image.'));
+        reader.onerror = () => reject(new Error('Could not read image.'));
+        reader.readAsDataURL(file);
+      })));
+      setImages(current => [...current, ...loaded]);
+      setImageError('');
+    } catch { setImageError('Could not read the selected images.'); }
+    finally { setAttaching(false); }
   }
 
   const composer = (
@@ -165,7 +205,8 @@ export function Workspace() {
       model={session.model} models={agent?.models ?? []} onModelChange={session.chooseModel}
       homeModelId={session.homeModelId} effort={session.effort} onEffortChange={session.setEffort}
       running={running} stopping={session.stopping} steering={session.steering}
-      mode={session.mode} onModeChange={session.setMode} modeLocked={!!session.selectedId}
+      capabilities={agent?.capabilities ?? []}
+      images={images} imageError={imageError} attaching={attaching} onAttachImages={files => void attachImages(files)} onRemoveImage={index => setImages(current => current.filter((_, i) => i !== index))}
       validating={session.validating}
     />
   );
@@ -200,10 +241,10 @@ export function Workspace() {
                   onSend={() => { const value = editingMessage.text.trim(); if (value && !running) void session.send(value, turn.id, () => setEditingMessage(null)); }}
                   onCancel={() => setEditingMessage(null)} onStop={() => void session.stop()} model={session.model} models={agent?.models ?? []} onModelChange={session.chooseModel}
                   homeModelId={session.homeModelId} effort={session.effort} onEffortChange={session.setEffort} running={running} stopping={session.stopping} steering={session.steering}
-                  mode={session.mode} onModeChange={session.setMode} modeLocked validating={false} />
+                  validating={false} />
               </div> : index === turns.length - 1 && turn.prompt.turnStatus === 'completed' && !running && !turn.activity.some(item => item.role === 'user')
-                ? <button className="user-msg editable-message" aria-label="Edit last message" onClick={() => setEditingMessage({ id: turn.id, text: turn.prompt!.text })}>{turn.prompt.text}</button>
-                : <div className="user-msg">{turn.prompt.text}</div>)}
+                ? <button className="user-msg editable-message" aria-label="Edit last message" onClick={() => setEditingMessage({ id: turn.id, text: turn.prompt!.text })}><UserMessageContent message={turn.prompt} /></button>
+                : <div className="user-msg"><UserMessageContent message={turn.prompt} /></div>)}
               {turn.activity.some(item => item.role !== 'interaction') && <AgentActivity items={turn.activity.filter(item => item.role !== 'interaction')} finished={!(running && session.activeRunId === turn.id)} />}
               {turn.activity.filter(item => item.role === 'interaction').map(item => <div key={item.id} className="interaction-history">{item.text}</div>)}
               {turn.answer && <div className="agent-msg"><ReactMarkdown remarkPlugins={[remarkGfm]}>{turn.answer.text}</ReactMarkdown></div>}
@@ -216,16 +257,20 @@ export function Workspace() {
           {session.mode === 'code' && !files.length && <div className="workspace-review"><button className="review-button" onClick={() => openReview()}>Review changes</button></div>}
           {session.interactions.map(interaction => <InteractionCard key={interaction.id} interaction={interaction} responding={session.responding} onRespond={answer => void session.respond(interaction.id, answer)} />)}
           {composer}
-          <div className="status">{session.mode === 'code' ? `Full host access · ${session.repositoryPath}` : 'Local workspace'}{session.model && ` · ${session.model.provider}`}</div>
+          <div className="status">{session.mode === 'code' ? `Full host access · ${session.repositoryPath}` : 'Read-only chat · Start a new chat to make changes'}{session.model && ` · ${session.model.provider}`}</div>
         </div>
       ) : (
         <div className="center">
           <div className="landing">
             <div className="context-line">
-              <span className="select-button"><Icon name="code" />{session.mode === 'code' ? (session.repositoryPath.split('/').filter(Boolean).at(-1) || 'Choose a repository') : agent ? agent.repository : 'No repository connected'}</span>
+              <details className="repository-picker" ref={repositoryPickerRef}>
+                <summary className="select-button"><Icon name="code" />{session.repositoryPath.split('/').filter(Boolean).at(-1) || 'Choose a repository'}<Icon name="chev" /></summary>
+                <div className="repository-menu">
+                  <label className="repository-path">Repository path<input aria-label="Repository path" value={session.repositoryPath} disabled={session.validating} onChange={event => session.setRepositoryPath(event.target.value)} placeholder="/absolute/path/to/repository" /></label>
+                </div>
+              </details>
               <span className="select-button"><Icon name="cloud" />{session.model?.provider ?? 'Local workspace'}</span>
             </div>
-            {session.mode === 'code' && <label className="repository-path">Repository path<input aria-label="Repository path" value={session.repositoryPath} disabled={session.validating} onChange={event => session.setRepositoryPath(event.target.value)} placeholder="/absolute/path/to/repository" /></label>}
             {composer}
             <div className="suggestions">
               {suggestions.map(item => (
@@ -255,6 +300,10 @@ export function Workspace() {
       {chatError && <p role="alert">{chatError}</p>}
     </div></div>}
   </div>;
+}
+
+function UserMessageContent({ message }: { message: Message }) {
+  return <>{message.images?.length ? <div className="message-images">{message.images.map((image, index) => <img key={`${image.name}-${index}`} src={image.url} alt={image.name} />)}</div> : null}{message.text}</>;
 }
 
 function AgentActivity({ items, finished }: { items: Message[]; finished: boolean }) {

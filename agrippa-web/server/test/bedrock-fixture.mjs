@@ -13,6 +13,7 @@ export function createBedrockFixture() {
     const { input, tools, reasoning } = JSON.parse(body);
     server.emit('fixtureModelInput', input);
     const declarations = [...(tools ?? []), ...input.flatMap(item => item.tools ?? [])];
+    server.emit('fixtureToolDeclarations', declarations);
     const user = input.findLast(item => item.role === 'user');
     const prompt = user?.content.map(part => part.text).join(' ') || '';
     server.emit('fixtureReasoningEffort', prompt, reasoning?.effort);
@@ -53,7 +54,12 @@ export function createBedrockFixture() {
     const jiraTool = declarations.flatMap(tool => tool.tools
       ? tool.tools.map(child => ({ ...child, namespace: tool.name }))
       : [tool]).find(tool => tool.name === 'draft_jira_ticket');
-    if (!toolResult && jiraTool && prompt.includes('jira ticket fixture')) {
+    const mcpTool = declarations.flatMap(tool => tool.tools
+      ? tool.tools.map(child => ({ ...child, namespace: tool.name }))
+      : [tool]).find(tool => tool.name === 'lookup' || tool.name === 'mcp__fixture__lookup');
+    if (!toolResult && mcpTool && prompt.includes('MCP fixture')) {
+      emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'mcp-fixture', name: mcpTool.name, namespace: mcpTool.namespace, arguments: '{}' } });
+    } else if (!toolResult && jiraTool && prompt.includes('jira ticket fixture')) {
       emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'jira-fixture', name: jiraTool.name, namespace: jiraTool.namespace,
         arguments: JSON.stringify({ summary: 'Investigate fixture', description: 'Context from README.\n\nAcceptance criteria:\n- Confirm the marker.', projectKey:'ENG', issueType:'Task' }) } });
     } else if (!toolResult && questionTool && prompt.includes('interactive question fixture')) {

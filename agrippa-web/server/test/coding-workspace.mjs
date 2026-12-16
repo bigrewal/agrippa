@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyWorkspaceDiff, createCodingWorkspace, diffVersion, repositoryRoot, workspaceDiff } from '../coding-workspace.mjs';
@@ -53,5 +53,23 @@ try {
   const nextDiff = await workspaceDiff(target, nextBaseline);
   await applyWorkspaceDiff(source, target, nextBaseline, diffVersion(nextDiff));
   assert.equal(await readFile(join(source, 'new.txt'), 'utf8'), 'second agent change\n');
+  const bin = join(root, 'fake-bin'), ready = join(root, 'git-ready'), exited = join(root, 'git-exited');
+  await mkdir(bin);
+  await writeFile(join(bin, 'git'), `#!/bin/sh\ntrap 'sleep 0.2; touch "${exited}"; exit 0' TERM\ntouch "${ready}"\nwhile :; do sleep 0.05; done\n`);
+  await chmod(join(bin, 'git'), 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  try {
+    const controller = new AbortController();
+    const preparing = createCodingWorkspace(source, join(root, 'cancelled-workspace'), root, revision, '.scratch', controller.signal);
+    for (let attempt = 0; attempt < 200; attempt++) {
+      try { await access(ready); break; } catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    }
+    await access(ready);
+    controller.abort();
+    await assert.rejects(preparing);
+    await access(exited);
+    await assert.rejects(access(join(root, 'cancelled-workspace')), { code: 'ENOENT' });
+  } finally { process.env.PATH = previousPath; }
   console.log('Passed: isolated workspace, review version, atomic conflict rejection and applying changes.');
 } finally { await rm(root, { recursive: true, force: true }); }

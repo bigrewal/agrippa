@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { access, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, resolve, basename, dirname } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import { openRepository, repositoryTools } from './repository.mjs';
 import { SessionStore } from './session-store.mjs';
 import { applyWorkspaceDiff, createCodingWorkspace, diffVersion, repositoryRoot, workspaceDiff } from './coding-workspace.mjs';
 import { createIssue, jiraConfig, jiraDraftTool, JiraDrafts } from './jira.mjs';
+import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 const env = process.env;
 const repository = resolve(env.AGRIPPA_REPO_DIR || '.');
 const binary = env.AGRIPPA_CODEX_BIN;
@@ -34,11 +35,19 @@ const IDLE_MS = 30 * 60_000;
 const TURN_MS = 3 * 60_000;
 const CODING_TURN_MS = 15 * 60_000;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+let mcpConfig = '';
 
 let snapshot;
 try {
   if (!binary) throw new Error('Set AGRIPPA_CODEX_BIN to the Agrippa-compatible Codex fork binary.');
   await access(binary);
+  if (env.AGRIPPA_MCP_CONFIG) {
+    const parsed = parseToml(await readFile(resolve(env.AGRIPPA_MCP_CONFIG), 'utf8'));
+    if (Object.keys(parsed).some(key => key !== 'mcp_servers') || !parsed.mcp_servers || typeof parsed.mcp_servers !== 'object' || Array.isArray(parsed.mcp_servers)) {
+      throw new Error('AGRIPPA_MCP_CONFIG must contain only an mcp_servers table.');
+    }
+    mcpConfig = stringifyToml(parsed);
+  }
   await mkdir(workspace, { recursive: true, mode: 0o700 });
   snapshot = await openRepository(repository);
   for (const chat of store.list()) for (const draft of jiraDrafts.list(chat.id)) {
@@ -62,37 +71,42 @@ async function prepareCodexHome(provider, model, configuredProviders = [provider
   const codexHome = persistentHome || await mkdtemp(join(root, 'session-'));
   await mkdir(codexHome, { recursive: true, mode: 0o700 });
   const modelProvider = provider.id;
+  const multiAgent = coding && env.AGRIPPA_ENABLE_MULTI_AGENT !== '0';
   const toolRoots = process.platform === 'darwin' ? ['/Library/Developer/CommandLineTools', '/opt/homebrew', '/usr/local'].filter(existsSync).map(path => `${JSON.stringify(path)} = "read"`).join('\n') : '';
   const permissions = coding ? `default_permissions = "agrippa-code"\n[permissions.agrippa-code.filesystem]\n":minimal" = "read"\n":workspace_roots" = "write"\n${toolRoots}` : `default_permissions = "agrippa-read"\n[permissions.agrippa-read.filesystem]\n":minimal" = "read"\n${JSON.stringify(workspace)} = "read"`;
   await writeFile(join(codexHome, 'config.toml'), `
 model = ${JSON.stringify(model)}
 model_provider = ${JSON.stringify(modelProvider)}
 approval_policy = "on-request"
-web_search = "disabled"
+web_search = "live"
 
 ${permissions}
 
 [shell_environment_policy]
 inherit = "none"
-${coding ? `\n[shell_environment_policy.set]\nTMPDIR = ${JSON.stringify(join(cwd, `.agrippa-tmp-${basename(dirname(cwd))}`))}\n` : ''}
+${coding ? `\n[shell_environment_policy.set]\nPATH = ${JSON.stringify(env.PATH || '/usr/bin:/bin')}\nTMPDIR = ${JSON.stringify(join(cwd, `.agrippa-tmp-${basename(dirname(cwd))}`))}\n` : ''}
 
 [features]
 default_mode_request_user_input = true
 shell_tool = ${coding}
-view_image = false
-multi_agent_v2 = false
+view_image = ${coding}
+multi_agent_v2 = ${multiAgent}
 apps = false
 plugins = false
 goals = false
 
 [agents]
-enabled = false
+enabled = ${multiAgent}
+max_threads = 4
+max_depth = 1
 
 [analytics]
 enabled = false
 
 ${configuredProviders.map(item => item.overrides).filter(Boolean).join('\n')}
-`);
+
+${mcpConfig}
+`, { mode: 0o600 });
   return codexHome;
 }
 
@@ -129,18 +143,20 @@ async function loadCatalog(provider) {
   }
 }
 
-async function startSession(session, id) {
+async function startSession(session, id, signal) {
   const { provider, model } = choices.get(session.homeModelId);
   const modelProvider = provider.id;
   const coding = session.metadata.mode === 'code';
   const cwd = coding ? join(store.dir(id), 'workspace') : workspace;
   if (coding && !session.metadata.baseline) {
-    session.metadata.baseline = await createCodingWorkspace(session.metadata.repositoryPath, cwd, store.dir(id), session.metadata.revision, `.agrippa-tmp-${id}`);
+    session.metadata.baseline = await createCodingWorkspace(session.metadata.repositoryPath, cwd, store.dir(id), session.metadata.revision, `.agrippa-tmp-${id}`, signal);
     store.save(session.metadata);
   } else if (coding) {
     try { await access(join(cwd, '.git')); } catch { throw new Error('This coding workspace is missing. Its changes cannot be recovered automatically.'); }
   }
+  signal?.throwIfAborted();
   const codexHome = await prepareCodexHome(provider, model, providers, join(store.dir(id), 'codex'), coding, cwd);
+  signal?.throwIfAborted();
   const environment = withoutJiraEnvironment(provider.environment);
   for (const configured of providers) {
     for (const key of ['XAI_API_KEY', 'ANTHROPIC_API_KEY']) {
@@ -166,16 +182,18 @@ async function startSession(session, id) {
       return session.snapshot.call(tool, args);
     },
     onClose: () => {
-      session.run?.finish('failed', 'Codex app server disconnected.');
+      if (session.run?.cancelled) session.run.finish('interrupted');
+      else session.run?.finish('failed', 'Codex app server disconnected.');
       session.connection = null;
       if (!session.pendingSteers && sessions.get(id) === session) sessions.delete(id);
     },
   });
   await session.connection.initialize();
+  signal?.throwIfAborted();
   const instructions = coding
     ? 'Work in the isolated repository workspace. Inspect files, implement the user’s request, and run appropriate checks. Do not commit, push, or modify the original repository. Explain your changes and test results.'
     : 'Answer questions about the configured Git snapshot. Use the repository tools to list and read files and cite paths. Keep workspace actions read-only.';
-  const jiraInstructions = ' When the user asks to create or draft a Jira ticket, investigate relevant repository context when useful, then use draft_jira_ticket. It creates only a draft for user review, not a Jira issue. Never claim that an issue was created until the user creates it in Agrippa.';
+  const jiraInstructions = ' When the user asks to create or draft a Jira ticket, investigate relevant repository context when useful, then use draft_jira_ticket. The @Jira mention refers to this drafting capability. It creates only a draft for user review, not a Jira issue. Never claim that an issue was created until the user creates it in Agrippa. Images attached to a chat message are supplied directly in that message. Do not assume they are files on disk.';
   const result = session.threadId
     ? await session.connection.request('thread/resume', { threadId: session.threadId, cwd, modelProvider, model, approvalPolicy: 'on-request', developerInstructions: instructions + jiraInstructions, excludeTurns: true, ...(coding ? { environments: [{ environmentId: 'local', cwd }] } : {}) })
     : await session.connection.request('thread/start', { cwd, modelProvider, model, approvalPolicy: 'on-request', ephemeral: false,
@@ -187,6 +205,7 @@ async function startSession(session, id) {
   session.threadId = result.thread.id;
   session.metadata.threadId = session.threadId;
   store.save(session.metadata);
+  signal?.throwIfAborted();
 }
 
 function handleEvent(session, method, params) {
@@ -225,6 +244,29 @@ function handleEvent(session, method, params) {
     run.emit({ type: 'tool', itemId: item.id, tool: item.tool,
       detail: typeof detail === 'string' ? detail : '',
       status: method === 'item/started' ? 'running' : item.success === true ? 'completed' : 'failed' });
+  } else if ((method === 'item/started' || method === 'item/completed') && ['mcpToolCall', 'collabAgentToolCall', 'webSearch', 'imageView', 'contextCompaction', 'plan'].includes(params.item?.type)) {
+    const item = params.item;
+    const labels = { mcpToolCall: 'MCP', collabAgentToolCall: 'Agent', webSearch: 'Search web', imageView: 'View image', contextCompaction: 'Compact context', plan: 'Plan' };
+    const detail = item.type === 'mcpToolCall' ? `${item.server} · ${item.tool}`
+      : item.type === 'collabAgentToolCall' ? String(item.tool ?? '')
+      : item.type === 'webSearch' ? String(item.query ?? '')
+      : item.type === 'imageView' ? String(item.path ?? '') : '';
+    const failed = item.status === 'failed' || item.status === 'interrupted';
+    const output = item.type === 'plan' && method === 'item/completed' ? item.text
+      : item.type === 'mcpToolCall' && item.error ? item.error.message : undefined;
+    run.emit({ type: 'tool', itemId: item.id, tool: labels[item.type], detail,
+      status: method === 'item/started' ? 'running' : failed ? 'failed' : 'completed',
+      ...(typeof output === 'string' ? { output: output.slice(0, 65_536) } : {}) });
+  } else if (method === 'item/mcpToolCall/progress' || method === 'item/plan/delta') {
+    const text = method === 'item/plan/delta' ? params.delta : `${params.message}\n`;
+    const used = run.outputBytes.get(params.itemId) ?? 0;
+    const delta = typeof text === 'string' ? text.slice(0, Math.max(0, 65_536 - used)) : '';
+    if (delta) { run.outputBytes.set(params.itemId, used + delta.length); run.emit({ type: 'tool_output', itemId: params.itemId, text: delta }); }
+  } else if (method === 'turn/plan/updated' && Array.isArray(params.plan)) {
+    const steps = params.plan.map(step => `${step.status === 'completed' ? '✓' : step.status === 'inProgress' ? '◌' : '○'} ${step.step}`).join('\n');
+    const output = [params.explanation, steps].filter(Boolean).join('\n\n').slice(0, 65_536);
+    run.emit({ type: 'tool', itemId: `${turnId}:plan`, tool: 'Plan', detail: '',
+      status: params.plan.every(step => step.status === 'completed') ? 'completed' : 'running', output });
   } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
     const kind = method === 'item/reasoning/summaryTextDelta' ? 'summary' : 'content';
     const index = kind === 'summary' ? params.summaryIndex : params.contentIndex;
@@ -269,20 +311,47 @@ function handleServerRequest(session, rpcId, method, params) {
 async function interrupt(session, run) {
   if (!run.cancelled || !run.turnId || run.interrupting || session.run !== run) return;
   run.interrupting = true;
+  run.cleaning = true;
+  run.interruptTimeout = setTimeout(() => {
+    if (session.run === run) session.connection?.stop();
+  }, 5000);
   try {
     await session.connection.request('turn/interrupt', { threadId: session.threadId, turnId: run.turnId });
-  } catch {
-    if (session.run === run) {
-      run.finish('failed', 'Could not stop the run. The agent process was closed.');
-      session.connection.stop();
+    const loaded = await session.connection.request('thread/loaded/list', {});
+    if (!Array.isArray(loaded.data) || loaded.nextCursor) throw new Error('Could not enumerate agent threads.');
+    const children = loaded.data.filter(threadId => threadId !== session.threadId);
+    for (const threadId of children) {
+      await session.connection.request('turn/interrupt', { threadId, turnId: '' });
     }
+    for (const threadId of [session.threadId, ...children]) {
+      await session.connection.request('thread/backgroundTerminals/clean', { threadId });
+    }
+    const deadline = Date.now() + 4000;
+    while (true) {
+      const terminals = await Promise.all([session.threadId, ...children].map(threadId => session.connection.request('thread/backgroundTerminals/list', { threadId, limit: 1 })));
+      if (terminals.every(result => Array.isArray(result.data) && !result.data.length)) break;
+      if (Date.now() >= deadline) throw new Error('Background commands did not stop.');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  } catch (error) {
+    if (session.run === run) {
+      run.cleaning = false;
+      run.finish('failed', 'Could not confirm that all agent commands stopped. The agent process was closed.');
+      session.connection?.stop();
+    }
+    return;
+  }
+  run.cleaning = false;
+  if (session.run === run && run.deferredFinish) {
+    run.finish(run.deferredFinish.status, run.deferredFinish.message);
   }
 }
 
-function streamTurn(response, id, session, prompt, requestId, effort, choice, modelId) {
+function streamTurn(response, id, session, prompt, images, requestId, effort, choice, modelId) {
   response.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   const run = {
     requestId,
+    startupAbort: new AbortController(),
     toolCalls: 0,
     steers: new Map(),
     interactions: new Map(),
@@ -293,7 +362,14 @@ function streamTurn(response, id, session, prompt, requestId, effort, choice, mo
     },
     finish(status, message) {
       if (session.run !== run) return;
+      // A steer can be accepted just as the turn completes. Persist its
+      // acknowledgement before the terminal event and before allowing a new turn.
+      if (run.cleaning || (!run.cancelled && session.pendingSteers)) {
+        run.deferredFinish = { status, message };
+        return;
+      }
       clearTimeout(timeout);
+      clearTimeout(run.interruptTimeout);
       for (const pending of run.interactions.values()) {
         run.emit({ type: 'interaction_resolved', interactionId: pending.id, outcome: 'expired' });
         pending.reject(new Error('The turn has ended.'));
@@ -319,7 +395,7 @@ function streamTurn(response, id, session, prompt, requestId, effort, choice, mo
     try {
       if (!session.connection) {
         if (session.metadata.mode === 'code' && !session.metadata.baseline) run.emit({ type: 'status', message: 'Preparing the isolated workspace…' });
-        await startSession(session, id);
+        await startSession(session, id, run.startupAbort.signal);
       }
       if (session.run !== run || run.cancelled) {
         run.finish('interrupted');
@@ -332,7 +408,7 @@ function streamTurn(response, id, session, prompt, requestId, effort, choice, mo
           ? { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } }
           : { approvalPolicy: 'on-request', permissions: session.metadata.mode === 'code' ? 'agrippa-code' : 'agrippa-read' }),
         ...(effort ? { effort } : {}),
-        input: [{ type: 'text', text: prompt, text_elements: [] }],
+        input: [...(prompt ? [{ type: 'text', text: prompt, text_elements: [] }] : []), ...images.map(image => ({ type: 'image', url: image.url }))],
       });
       session.modelId = modelId;
       session.metadata.modelId = modelId;
@@ -340,7 +416,7 @@ function streamTurn(response, id, session, prompt, requestId, effort, choice, mo
       run.turnId = result.turn.id;
       await interrupt(session, run);
     } catch (error) {
-      run.finish('failed', error.message);
+      run.finish(run.cancelled ? 'interrupted' : 'failed', run.cancelled ? undefined : error.message);
       if (sessions.get(id) === session) sessions.delete(id);
       session.connection?.stop();
     }
@@ -365,7 +441,7 @@ function json(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-async function body(request) {
+async function body(request, limit = 40_000) {
   if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')) return null;
   request.setEncoding('utf8');
   let text = '';
@@ -373,9 +449,27 @@ async function body(request) {
   let oversized = false;
   for await (const chunk of request) {
     if (!oversized) text += chunk;
-    oversized ||= Buffer.byteLength(text) > 40_000;
+    oversized ||= Buffer.byteLength(text) > limit;
   }
   try { return oversized ? null : JSON.parse(text); } catch { return null; }
+}
+
+function validateImages(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 4) throw new Error('Attach up to four images.');
+  return value.map(image => {
+    if (!image || typeof image.name !== 'string' || !image.name.trim() || image.name.length > 255 || typeof image.url !== 'string') throw new Error('An image attachment is invalid.');
+    const match = /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/.exec(image.url);
+    if (!match) throw new Error('Use PNG, JPEG, WebP or GIF images.');
+    const bytes = Buffer.from(match[2], 'base64');
+    if (!bytes.length || bytes.length > 2 * 1024 * 1024 || bytes.toString('base64') !== match[2]) throw new Error('Each image must be at most 2 MB.');
+    const valid = match[1] === 'png' ? bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+      : match[1] === 'jpeg' ? bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))
+      : match[1] === 'gif' ? ['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))
+      : bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP';
+    if (!valid) throw new Error('The image content does not match its format.');
+    return { name: image.name.trim(), url: image.url };
+  });
 }
 
 const server = createServer(async (request, response) => {
@@ -391,7 +485,8 @@ const server = createServer(async (request, response) => {
       .filter(([, choice]) => choice.provider === enabledProvider)
       .map(([id, { provider, ...choice }]) => ({ id, ...choice, provider: provider.label,
         switchableFrom: [...choices.entries()].filter(([, home]) => canRoute(home, { provider, ...choice })).map(([homeId]) => homeId) })));
-    return json(response, 200, { repository: basename(repository), repositoryPath: repository, revision: snapshot.revision, defaultModelId, models });
+    return json(response, 200, { repository: basename(repository), repositoryPath: repository, revision: snapshot.revision, defaultModelId, models,
+      capabilities: [{ id: 'jira', label: 'Jira', description: 'Draft tickets for review', status: jira ? 'Drafts and Jira creation available' : 'Drafts available · Jira not connected' }] });
   }
   if (request.method === 'GET' && request.url === '/api/agent/sessions') {
     const chats = store.list().map(chat => sessions.get(chat.id)?.run ? chat : store.recover(chat));
@@ -451,7 +546,7 @@ const server = createServer(async (request, response) => {
       return json(response, 200, { path });
     } catch (error) { return json(response, 400, { error: error.message }); }
   }
-  const match = /^\/api\/agent\/sessions\/([^/]+)(?:\/(turns|interrupt|steer|settings|diff|patch|apply|respond))?$/.exec(request.url || '');
+  const match = /^\/api\/agent\/sessions\/([^/]+)(?:\/(turns|interrupt|steer|settings|diff|patch|apply|respond|capabilities))?$/.exec(request.url || '');
   if (!match || !uuid.test(match[1])) {
     return json(response, 404, { error: 'Unknown agent endpoint.' });
   }
@@ -460,6 +555,30 @@ const server = createServer(async (request, response) => {
   if (applying.has(id)) return json(response, 409, { error: 'Changes are being applied. Please wait.' });
   if (editing.has(id)) return json(response, 409, { error: 'This chat is being edited. Please wait.' });
   let session = sessions.get(id);
+  if (request.method === 'GET' && operation === 'capabilities') {
+    if (!session?.connection || !session.threadId) return json(response, 409, { error: 'Start or resume this chat to discover its capabilities.' });
+    try {
+      const cwd = session.metadata.mode === 'code' ? join(store.dir(id), 'workspace') : workspace;
+      const [skills, firstPage] = await Promise.all([
+        session.connection.request('skills/list', { cwds: [cwd] }),
+        session.connection.request('mcpServerStatus/list', { threadId: session.threadId, limit: 100 }),
+      ]);
+      const servers = [...(firstPage.data ?? [])];
+      let cursor = firstPage.nextCursor;
+      while (cursor && servers.length < 500) {
+        const page = await session.connection.request('mcpServerStatus/list', { threadId: session.threadId, cursor, limit: 100 });
+        servers.push(...(page.data ?? []));
+        cursor = page.nextCursor;
+      }
+      return json(response, 200, {
+        skills: (skills.data ?? []).flatMap(entry => (entry.skills ?? []).map(skill => ({ name: skill.name, description: skill.description, path: skill.path, enabled: skill.enabled }))),
+        skillErrors: (skills.data ?? []).flatMap(entry => entry.errors ?? []).length,
+        mcpServers: servers.map(server => ({ name: server.name, authStatus: server.authStatus, runtimeStatus: server.runtimeStatus ?? null,
+          tools: Object.keys(server.tools ?? {}), toolsError: !!server.toolsError })),
+        truncated: !!cursor,
+      });
+    } catch (error) { return json(response, 502, { error: `Could not discover Codex capabilities: ${error.message}` }); }
+  }
   if (request.method === 'GET' && (operation === 'diff' || operation === 'patch')) {
     const metadata = store.get(id);
     if (!metadata) return json(response, 404, { error: 'Chat not found.' });
@@ -523,7 +642,7 @@ const server = createServer(async (request, response) => {
     return json(response, 404, { error: 'Unknown agent endpoint.' });
   }
   let data;
-  try { data = await body(request); } catch { return; }
+  try { data = await body(request, operation === 'turns' ? 12 * 1024 * 1024 : 40_000); } catch { return; }
   if (deleting.has(id)) return json(response, 409, { error: 'This chat is being deleted.' });
   if (applying.has(id)) return json(response, 409, { error: 'Changes are being applied. Please wait.' });
   if (editing.has(id)) return json(response, 409, { error: 'This chat is being edited. Please wait.' });
@@ -575,6 +694,10 @@ const server = createServer(async (request, response) => {
   if (operation === 'interrupt') {
     if (session?.run?.requestId !== data.requestId) return json(response, 404, { error: 'The run is no longer active.' });
     session.run.cancelled = true;
+    if (!session.run.turnId) {
+      session.run.startupAbort.abort();
+      session.connection?.stop();
+    }
     void interrupt(session, session.run);
     return json(response, 202, { status: 'interrupting' });
   }
@@ -590,18 +713,24 @@ const server = createServer(async (request, response) => {
     try {
       await session.connection.request('turn/steer', { threadId: session.threadId, expectedTurnId: run.turnId,
         clientUserMessageId: data.messageId, input: [{ type: 'text', text: entry.text, text_elements: [] }] });
-      if (!entry.emitted) { entry.emitted = true; run.emit({ type: 'steer', itemId: data.messageId, text: entry.text }); }
+      if (!entry.emitted && session.run === run) { entry.emitted = true; run.emit({ type: 'steer', itemId: data.messageId, text: entry.text }); }
       return json(response, 202, { status: 'accepted' });
     } catch {
       if (!entry.emitted) run.steers.delete(data.messageId);
       return json(response, 409, { error: 'The agent could not accept guidance. The run may have finished; send it as a new message.' });
     } finally {
       session.pendingSteers--;
+      if (!session.pendingSteers && session.run === run && run.deferredFinish) {
+        run.finish(run.deferredFinish.status, run.deferredFinish.message);
+      }
       if (!session.pendingSteers && !session.connection && !session.run && sessions.get(id) === session) sessions.delete(id);
     }
   }
-  if (typeof data.prompt !== 'string' || !data.prompt.trim() || data.prompt.length > 8_000) {
-    return json(response, 400, { error: 'Enter a prompt of 1 to 8,000 characters.' });
+  let images;
+  try { images = validateImages(data.images); }
+  catch (error) { return json(response, 400, { error: error.message }); }
+  if (typeof data.prompt !== 'string' || (!data.prompt.trim() && !images.length) || data.prompt.length > 8_000) {
+    return json(response, 400, { error: 'Enter a message or attach an image.' });
   }
   if (session?.run || session?.pendingSteers) return json(response, 409, { error: 'This session already has an active turn.' });
   if (data.editOf !== undefined && (typeof data.editOf !== 'string' || !uuid.test(data.editOf) || !store.get(id))) return json(response, 400, { error: 'This message cannot be edited.' });
@@ -623,7 +752,9 @@ const server = createServer(async (request, response) => {
     let metadata = store.get(id);
     if (metadata) {
       metadata = store.recover(metadata);
-      if (!metadata.threadId) return json(response, 409, { error: 'This chat did not establish a resumable Codex thread. Its transcript is still available; start a new chat to continue.' });
+      if (!metadata.threadId && !store.events(id).some(record => record.event?.type === 'done' && record.event.status === 'interrupted')) {
+        return json(response, 409, { error: 'This chat did not establish a resumable Codex thread. Its transcript is still available; start a new chat to continue.' });
+      }
       const home = choices.get(metadata.homeModelId);
       if (!home || !canRoute(home, choice)) return json(response, 409, { error: 'This saved chat cannot use that model with the current provider configuration.' });
       let pinned;
@@ -643,7 +774,7 @@ const server = createServer(async (request, response) => {
         } catch (error) { return json(response, 400, { error: error.message }); }
       }
       const now = new Date().toISOString();
-      metadata = { id, title: data.prompt.trim().slice(0, 80), createdAt: now, updatedAt: now,
+      metadata = { id, title: data.prompt.trim().slice(0, 80) || 'Image', createdAt: now, updatedAt: now,
         modelId, homeModelId: modelId, effort: data.effort ?? null, mode, repositoryPath: selectedRepository, revision, threadId: null, activeRunId: null };
       store.save(metadata);
       session = { modelId, homeModelId: modelId, metadata, snapshot, run: null, touched: Date.now() };
@@ -660,6 +791,7 @@ const server = createServer(async (request, response) => {
       if (!latest || latest.requestId !== data.editOf || !events.some(record => record.requestId === data.editOf && record.event?.type === 'done' && record.event.status === 'completed')) throw new Error('Only the latest successfully completed turn can be edited.');
       if (events.some(record => record.requestId === data.requestId)) throw new Error('This request was already submitted.');
       if (events.some(record => record.requestId === data.editOf && record.event?.type === 'steer')) throw new Error('This turn contains guidance and cannot be edited yet.');
+      if (data.images === undefined) images = validateImages(latest.images);
       if (!session.connection) await startSession(session, id);
       const history = await session.connection.request('thread/read', { threadId: session.threadId, includeTurns: true });
       const lastTurn = history.thread?.turns?.at(-1);
@@ -669,7 +801,7 @@ const server = createServer(async (request, response) => {
       const fork = await session.connection.request('thread/fork', { threadId: session.threadId, beforeTurnId: lastTurn.id, excludeTurns: true });
       if (!fork.thread?.id || fork.thread.id === session.threadId) throw new Error('Codex could not fork this conversation.');
       // A prompt record becomes visible only after the atomic metadata update.
-      store.append(id, { requestId: data.requestId, editTransaction: data.requestId, prompt: data.prompt.trim(), modelId, effort: effort ?? defaultEffort });
+      store.append(id, { requestId: data.requestId, editTransaction: data.requestId, prompt: data.prompt.trim(), ...(images.length ? { images } : {}), modelId, effort: effort ?? defaultEffort });
       const title = events.filter(record => record.prompt !== undefined).length === 1 && session.metadata.title === latest.prompt.slice(0, 80)
         ? data.prompt.trim().slice(0, 80) : session.metadata.title;
       const metadata = { ...session.metadata, title, threadId: fork.thread.id, activeRunId: data.requestId, effort, updatedAt: new Date().toISOString(), edits: [...(session.metadata.edits ?? []), { previousRequestId: data.editOf, requestId: data.requestId }] };
@@ -684,9 +816,9 @@ const server = createServer(async (request, response) => {
     session.metadata.effort = effort;
     session.metadata.updatedAt = new Date().toISOString();
     store.save(session.metadata);
-    store.append(id, { requestId: data.requestId, prompt: data.prompt.trim(), modelId, effort: effort ?? defaultEffort });
+    store.append(id, { requestId: data.requestId, prompt: data.prompt.trim(), ...(images.length ? { images } : {}), modelId, effort: effort ?? defaultEffort });
   }
-  streamTurn(response, id, session, data.prompt.trim(), data.requestId, effort ?? defaultEffort, choice, modelId);
+  streamTurn(response, id, session, data.prompt.trim(), images, data.requestId, effort ?? defaultEffort, choice, modelId);
 });
 
 setInterval(() => {

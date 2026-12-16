@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
-let turn, counter = 0;
+let turn, counter = 0, hangInterrupt = false, steerRace = false;
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
   if (message.method === 'initialize') send({id: message.id, result:{}});
@@ -13,11 +13,43 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({id:message.id, result:{turn:{id:turn}}});
     const prompt = message.params.input[0].text;
     const common = {threadId:'fixture-thread', turnId:turn, itemId:'fixture-item'};
-    if (prompt.includes('approval')) send({id:2000+counter, method:'item/commandExecution/requestApproval', params:{...common, command:'printf hello', cwd:'/tmp', reason:'Needs permission', availableDecisions:['accept','decline','cancel']}});
+    hangInterrupt = prompt.includes('hang interrupt');
+    steerRace = prompt.includes('steer race');
+    if (steerRace) {
+      send({method:'turn/started', params:{threadId:'fixture-thread', turn:{id:turn}}});
+    } else if (prompt.includes('native activity')) {
+      for (const item of [
+        { type:'mcpToolCall', id:'mcp-1', server:'fixture', tool:'lookup', status:'inProgress' },
+        { type:'collabAgentToolCall', id:'agent-1', tool:'spawnAgent', status:'inProgress' },
+        { type:'webSearch', id:'search-1', query:'fixture query' },
+        { type:'plan', id:'plan-1', text:'' },
+      ]) send({method:'item/started', params:{...common, item}});
+      send({method:'item/mcpToolCall/progress', params:{...common, itemId:'mcp-1', message:'Loading fixture'}});
+      send({method:'item/plan/delta', params:{...common, itemId:'plan-1', delta:'Inspect the fixture'}});
+      send({method:'turn/plan/updated', params:{...common, explanation:'Fixture plan', plan:[{step:'Inspect',status:'inProgress'}]}});
+      send({method:'turn/plan/updated', params:{...common, explanation:'Fixture plan', plan:[{step:'Inspect',status:'completed'}]}});
+      for (const item of [
+        { type:'mcpToolCall', id:'mcp-1', server:'fixture', tool:'lookup', status:'completed' },
+        { type:'collabAgentToolCall', id:'agent-1', tool:'spawnAgent', status:'completed' },
+        { type:'webSearch', id:'search-1', query:'fixture query' },
+        { type:'plan', id:'plan-1', text:'Inspect the fixture' },
+      ]) send({method:'item/completed', params:{...common, item}});
+      send({method:'turn/completed', params:{threadId:'fixture-thread',turn:{id:turn,status:'completed'}}});
+    } else if (prompt.includes('approval')) send({id:2000+counter, method:'item/commandExecution/requestApproval', params:{...common, command:'printf hello', cwd:'/tmp', reason:'Needs permission', availableDecisions:['accept','decline','cancel']}});
     else send({id:2000+counter, method:'item/tool/requestUserInput', params:{...common, isBlocking:true, questions:[{id:'style', header:'Style', question:'Which style?', options:[{label:'Minimal',description:'Simple'},{label:'Detailed',description:'More'}], isOther:true, isSecret:false},{id:'secret', header:'Secret', question:'Secret?', options:null, isSecret:true}]}});
+  } else if (message.method === 'turn/steer' && steerRace) {
+    send({method:'turn/completed', params:{threadId:'fixture-thread',turn:{id:turn,status:'completed'}}});
+    setTimeout(() => send({id:message.id,result:{turnId:turn}}), 100);
   } else if (message.method === 'turn/interrupt') {
+    if (hangInterrupt) continue;
     send({id:message.id,result:{}});
     send({method:'turn/completed',params:{threadId:'fixture-thread',turn:{id:turn,status:'interrupted'}}});
+  } else if (message.method === 'thread/backgroundTerminals/clean') {
+    send({id:message.id,result:{}});
+  } else if (message.method === 'thread/loaded/list') {
+    send({id:message.id,result:{data:['fixture-thread'],nextCursor:null}});
+  } else if (message.method === 'thread/backgroundTerminals/list') {
+    send({id:message.id,result:{data:[],nextCursor:null}});
   } else if (!message.method && message.id >= 2000) {
     send({method:'serverRequest/resolved',params:{threadId:'fixture-thread',requestId:message.id}});
     send({method:'item/completed',params:{threadId:'fixture-thread',turnId:turn,item:{type:'agentMessage',id:`message-${counter}`,text:message.result?.answers?.secret?.answers?.[0] === 'private-answer' ? 'Secret received.' : JSON.stringify(message.result)}}});

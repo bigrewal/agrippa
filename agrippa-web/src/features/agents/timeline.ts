@@ -1,4 +1,4 @@
-import type { AgentEvent } from '../../api/agent';
+import type { AgentEvent, ImageAttachment } from '../../api/agent';
 
 type ToolEvent = Extract<AgentEvent, { type: 'tool' }>;
 type ToolOutputEvent = Extract<AgentEvent, { type: 'tool_output' }>;
@@ -12,6 +12,7 @@ export interface Message {
   id: string;
   role: 'user' | 'agent' | 'activity' | 'interaction';
   text: string;
+  images?: ImageAttachment[];
   runId?: string;
   entries?: ActivityEntry[];
   finished?: boolean;

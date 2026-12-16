@@ -4,7 +4,11 @@ export interface AgentStatus {
   revision: string;
   defaultModelId: string;
   models: AgentModel[];
+  capabilities?: AgentCapability[];
 }
+
+export interface AgentCapability { id: string; label: string; description: string; status: string }
+export interface ImageAttachment { name: string; url: string }
 
 export interface AgentModel {
   id: string;
@@ -51,7 +55,7 @@ export interface SavedChat extends SavedChatSummary {
   threadId: string | null;
   activeRunId: string | null;
   running: boolean;
-  events: { requestId: string; prompt?: string; event?: AgentEvent }[];
+  events: { requestId: string; prompt?: string; images?: ImageAttachment[]; event?: AgentEvent }[];
 }
 
 export async function listAgentSessions(): Promise<SavedChatSummary[]> {
@@ -154,8 +158,9 @@ export async function streamTurn(
   onEvent: (event: AgentEvent) => void,
   editOf?: string,
   onAccepted?: () => void,
+  images?: ImageAttachment[],
 ) {
-  const response = await post(sessionId, 'turns', { requestId, prompt, followup, modelId, effort, mode, repositoryPath, ...(editOf ? { editOf } : {}) });
+  const response = await post(sessionId, 'turns', { requestId, prompt, followup, modelId, effort, mode, repositoryPath, ...(editOf ? { editOf } : {}), ...(images?.length ? { images } : {}) });
   if (!response.body || !response.headers.get('content-type')?.includes('application/x-ndjson')) {
     throw new Error('The agent API did not return a stream.');
   }

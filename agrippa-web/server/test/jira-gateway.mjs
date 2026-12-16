@@ -19,13 +19,15 @@ async function stop() { gateway.kill(); await once(gateway,'close'); gateway = n
 const json = (method, payload) => ({method,headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
 async function createDraft() {
   const id = randomUUID();
-  const response = await fetch(`${origin}/api/agent/sessions/${id}/turns`,json('POST',{requestId:randomUUID(),prompt:'Draft a ticket',modelId:'direct-xai:grok-4.7'}));
+  const response = await fetch(`${origin}/api/agent/sessions/${id}/turns`,json('POST',{requestId:randomUUID(),prompt:'@Jira Draft a ticket',modelId:'direct-xai:grok-4.7'}));
   assert.equal(response.status,200); const events=(await response.text()).trim().split('\n').map(JSON.parse);
   const draft=events.find(event=>event.type==='jira_draft')?.draft; assert(draft,JSON.stringify(events));
   return draft;
 }
 try {
   await start();
+  const status = await (await fetch(`${origin}/api/agent/status`)).json();
+  assert.equal(status.capabilities.find(item => item.id === 'jira')?.status, 'Drafts and Jira creation available');
   const draft=await createDraft();
   await assert.rejects(readFile(log),{code:'ENOENT'});
   const state=await (await fetch(`${origin}/api/agent/jira`)).json(); assert(state.configured); assert(state.drafts.some(item=>item.id===draft.id));

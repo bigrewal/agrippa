@@ -3,11 +3,18 @@ import { appendFile, copyFile, lstat, mkdir, mkdtemp, readlink, realpath, rm, sy
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { promisify } from 'node:util';
-
-const exec = promisify(execFile);
 const MAX_DIFF = 4_000_000;
-const git = async (cwd, args, options = {}) => (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, maxBuffer: MAX_DIFF * 2, ...options })).stdout;
+function git(cwd, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    let result;
+    const child = execFile('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, maxBuffer: MAX_DIFF * 2, ...options }, (error, stdout) => {
+      result = { error, stdout };
+    });
+    // execFile invokes its callback immediately on abort, before the child has
+    // actually exited. Wait for close before removing a partial workspace.
+    child.once('close', () => result?.error ? reject(result.error) : resolve(result?.stdout ?? ''));
+  });
+}
 
 export async function repositoryRoot(path) {
   if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('Enter an absolute path to a local Git repository.');
@@ -34,22 +41,25 @@ async function ensureParents(root, path) {
   }
 }
 
-export async function createCodingWorkspace(source, target, chatDir, revision, scratch = '.agrippa-tmp') {
+export async function createCodingWorkspace(source, target, chatDir, revision, scratch = '.agrippa-tmp', signal) {
   const patchPath = join(chatDir, 'initial.patch');
   try {
+    const runGit = (cwd, args) => git(cwd, args, { signal });
+    signal?.throwIfAborted();
     const sourceRoot = await realpath(source);
     if (inside(sourceRoot, join(await realpath(chatDir), 'workspace'))) throw new Error('The workspace storage directory must be outside the selected repository.');
-    const patch = await git(source, ['diff', '--binary', '--no-ext-diff', revision, '--']);
-    const untracked = (await git(source, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
-    const submodules = await git(source, ['ls-files', '--stage']);
+    const patch = await runGit(source, ['diff', '--binary', '--no-ext-diff', revision, '--']);
+    const untracked = (await runGit(source, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
+    const submodules = await runGit(source, ['ls-files', '--stage']);
     if (submodules.split('\n').some(line => line.startsWith('160000 '))) throw new Error('Repositories containing submodules are not supported in coding workspaces yet.');
-    await git(source, ['clone', '--no-local', '--no-hardlinks', '--no-checkout', '--', source, target]);
-    await git(target, ['checkout', '--detach', revision]);
+    await runGit(source, ['clone', '--no-local', '--no-hardlinks', '--no-checkout', '--', source, target]);
+    await runGit(target, ['checkout', '--detach', revision]);
     if (patch) {
       await writeFile(patchPath, patch, { mode: 0o600 });
-      await git(target, ['apply', '--binary', '--', patchPath]);
+      await runGit(target, ['apply', '--binary', '--', patchPath]);
     }
     for (const name of untracked) {
+      signal?.throwIfAborted();
       const from = resolve(source, name);
       const to = resolve(target, name);
       if (!inside(source, from) || !inside(target, to) || name.split('/').includes('.git')) throw new Error('A repository path cannot be copied safely.');
@@ -64,12 +74,13 @@ export async function createCodingWorkspace(source, target, chatDir, revision, s
       else throw new Error('A repository file has an unsupported type.');
     }
     // A private baseline records the starting state, so the review shows only agent changes.
-    await git(target, ['add', '-A']);
-    await git(target, ['-c', 'user.name=Agrippa', '-c', 'user.email=agrippa@localhost', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '--no-verify', '-m', 'Agrippa workspace baseline']);
+    signal?.throwIfAborted();
+    await runGit(target, ['add', '-A']);
+    await runGit(target, ['-c', 'user.name=Agrippa', '-c', 'user.email=agrippa@localhost', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '--no-verify', '-m', 'Agrippa workspace baseline']);
     // Keep process temporary files inside the sandbox without including them in the patch.
     await mkdir(join(target, scratch));
     await appendFile(join(target, '.git', 'info', 'exclude'), `\n/${scratch}/\n`);
-    return (await git(target, ['rev-parse', '--verify', 'HEAD'])).trim();
+    return (await runGit(target, ['rev-parse', '--verify', 'HEAD'])).trim();
   } catch (error) {
     await rm(target, { recursive: true, force: true });
     throw new Error(`Could not create the isolated workspace: ${error.message}`);

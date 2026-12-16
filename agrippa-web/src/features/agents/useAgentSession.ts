@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { deleteAgentSession, getAgentSession, getAgentStatus, interruptTurn, listAgentSessions, renameAgentSession, respondToInteraction, saveChatSettings, steerTurn, streamTurn, validateRepository, type AgentInteraction, type AgentStatus, type SavedChat, type SavedChatSummary } from '../../api/agent';
+import { deleteAgentSession, getAgentSession, getAgentStatus, interruptTurn, listAgentSessions, renameAgentSession, respondToInteraction, saveChatSettings, steerTurn, streamTurn, validateRepository, type AgentInteraction, type AgentStatus, type ImageAttachment, type SavedChat, type SavedChatSummary } from '../../api/agent';
 import { finishActivity, updateActivity, type Message } from './timeline';
 
 export function useAgentSession() {
   const [agent, setAgent] = useState<AgentStatus>();
   const [modelId, setModelId] = useState('');
   const [homeModelId, setHomeModelId] = useState('');
-  const [mode, setModeState] = useState<'ask' | 'code'>('ask');
+  const [mode, setModeState] = useState<'ask' | 'code'>('code');
   const [repositoryPath, setRepositoryPathState] = useState('');
   const [effort, setEffortState] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
@@ -21,7 +21,7 @@ export function useAgentSession() {
   const [steering, setSteering] = useState(false);
   const [validating, setValidating] = useState(false);
   const validation = useRef(false);
-  const activeRun = useRef<{ sessionId: string; requestId: string } | null>(null);
+  const activeRun = useRef<{ sessionId: string; requestId: string; accepted: Promise<boolean> } | null>(null);
   const sessionId = useRef<string | null>(null);
   const followup = useRef(false);
   const selection = useRef(0);
@@ -36,7 +36,7 @@ export function useAgentSession() {
     const requests = new Map<string, AgentInteraction & { runId: string }>();
     let lastDone: { status: 'completed' | 'interrupted' | 'failed'; message?: string } | undefined;
     for (const record of chat.events) {
-      if (record.prompt !== undefined) { restored.push({ id: record.requestId, runId: record.requestId, role: 'user', text: record.prompt }); lastDone = undefined; }
+      if (record.prompt !== undefined) { restored.push({ id: record.requestId, runId: record.requestId, role: 'user', text: record.prompt, images: record.images }); lastDone = undefined; }
       const event = record.event;
       if (!event) continue;
       if (event.type === 'interaction') requests.set(event.interaction.id, { ...event.interaction, runId: record.requestId });
@@ -60,8 +60,9 @@ export function useAgentSession() {
     setRepositoryPathState(chat.repositoryPath ?? '');
     setEffortState(chat.effort ?? '');
     followup.current = !!chat.threadId;
-    if (chat.running && chat.activeRunId) activeRun.current = { sessionId: chat.id, requestId: chat.activeRunId };
+    if (chat.running && chat.activeRunId) activeRun.current = { sessionId: chat.id, requestId: chat.activeRunId, accepted: Promise.resolve(true) };
     else if (activeRun.current?.sessionId === chat.id) activeRun.current = null;
+    if (!chat.running) setStopping(false);
     setActivity(chat.running ? 'Run in progress…' : lastDone?.status === 'interrupted' ? lastDone.message || 'Previous run stopped.' : '');
     setError(lastDone?.status === 'failed' ? lastDone.message || 'The previous run failed.' : '');
     setRunning(chat.running);
@@ -123,7 +124,6 @@ export function useAgentSession() {
     if (sessionId.current && model) persistSettings(sessionId.current, model.id, value);
   }
 
-  function setMode(value: 'ask' | 'code') { if (!sessionId.current && !activeRun.current) setModeState(value); }
   function setRepositoryPath(value: string) { if (!sessionId.current && !activeRun.current) setRepositoryPathState(value); }
 
   async function prepareRepository() {
@@ -136,18 +136,20 @@ export function useAgentSession() {
     finally { validation.current = false; setValidating(false); }
   }
 
-  async function send(prompt: string, editOf?: string, onAccepted?: () => void) {
-    if (!model || !prompt || activeRun.current) return;
+  async function send(prompt: string, editOf?: string, onAccepted?: () => void, images?: ImageAttachment[]) {
+    if (!model || (!prompt && !images?.length) || activeRun.current) return;
     const id = sessionId.current ??= crypto.randomUUID();
     setSelectedId(id);
     localStorage.setItem('agrippa.activeChat', id);
     if (!homeModelId) setHomeModelId(model.id);
     const requestId = crypto.randomUUID();
-    activeRun.current = { sessionId: id, requestId };
+    let resolveAccepted!: (accepted: boolean) => void;
+    const accepted = new Promise<boolean>(resolve => { resolveAccepted = resolve; });
+    activeRun.current = { sessionId: id, requestId, accepted };
     setRunning(true);
     setActivity('Starting Codex…');
     setError('');
-    if (!editOf) setMessages(previous => [...previous, { id: requestId, runId: requestId, role: 'user', text: prompt }]);
+    if (!editOf) setMessages(previous => [...previous, { id: requestId, runId: requestId, role: 'user', text: prompt, images }]);
     try {
       await pendingSettings.current;
       const status = await streamTurn(id, requestId, prompt, followup.current, model.id, effort || null, mode, repositoryPath, event => {
@@ -178,15 +180,17 @@ export function useAgentSession() {
           });
         }
       }, editOf, () => {
-        if (editOf) setMessages(previous => [...previous.filter(message => message.runId !== editOf && message.id !== editOf), { id: requestId, runId: requestId, role: 'user', text: prompt }]);
+        resolveAccepted(true);
+        if (editOf) setMessages(previous => [...previous.filter(message => message.runId !== editOf && message.id !== editOf), { id: requestId, runId: requestId, role: 'user', text: prompt, images: previous.find(message => message.id === editOf)?.images }]);
         onAccepted?.();
-      });
+      }, images);
       if (status !== 'failed') followup.current = true;
     } catch (cause) {
       setActivity('');
       setMessages(previous => finishActivity(previous, requestId, 'failed'));
       setError(cause instanceof Error ? cause.message : 'The agent connection failed.');
     } finally {
+      resolveAccepted(false);
       activeRun.current = null;
       setRunning(false);
       setInteractions(previous => previous.filter(item => item.runId !== requestId));
@@ -235,6 +239,7 @@ export function useAgentSession() {
     if (!run || stopping) return;
     setStopping(true);
     try {
+      if (!await run.accepted || activeRun.current !== run) return;
       await interruptTurn(run.sessionId, run.requestId);
     } catch (cause) {
       if (activeRun.current === run) {
@@ -251,7 +256,7 @@ export function useAgentSession() {
     setSelectedId(null);
     localStorage.removeItem('agrippa.activeChat');
     setHomeModelId('');
-    setModeState('ask');
+    setModeState('code');
     setRepositoryPathState(agent?.repositoryPath ?? '');
     followup.current = false;
     setMessages([]);
@@ -260,7 +265,7 @@ export function useAgentSession() {
     if (agent) setError('');
   }
 
-  return { agent, model, homeModelId, effort, chooseModel, setEffort, mode, setMode, repositoryPath, setRepositoryPath, prepareRepository, validating, messages, recent, selectedId, openChat, activity, error, running, activeRunId: activeRun.current?.requestId, interactions, responding, respond, stopping, steering, send, steer, stop, reset, renameChat, deleteChat };
+  return { agent, model, homeModelId, effort, chooseModel, setEffort, mode, repositoryPath, setRepositoryPath, prepareRepository, validating, messages, recent, selectedId, openChat, activity, error, running, activeRunId: activeRun.current?.requestId, interactions, responding, respond, stopping, steering, send, steer, stop, reset, renameChat, deleteChat };
 }
 
 function interactionText(event: Extract<import('../../api/agent').AgentEvent, { type: 'interaction_resolved' }>): string {

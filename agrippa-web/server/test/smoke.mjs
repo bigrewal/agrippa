@@ -33,6 +33,7 @@ try {
       AGRIPPA_REPO_DIR: repository,
       AGRIPPA_DATA_DIR: dataDir,
       AGRIPPA_AGENT_PORT: '0',
+      AGRIPPA_ENABLE_MULTI_AGENT: '1',
       AGRIPPA_MODEL_PROVIDER: 'bedrock',
       AGRIPPA_MODEL: 'global.xai.grok-4.7',
       AGRIPPA_BEDROCK_ENDPOINT: `http://127.0.0.1:${fixture.address().port}/openai/v1`,
@@ -224,10 +225,17 @@ try {
 
   const codingSession = randomUUID();
   const codingRunId = randomUUID();
+  let codingTools;
+  const captureCodingTools = tools => { codingTools ??= tools; };
+  fixture.on('fixtureToolDeclarations', captureCodingTools);
   const codingResponse = await fetch(`${origin}/api/agent/sessions/${codingSession}/turns`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ requestId: codingRunId, prompt: 'Run the native coding fixture.', modelId: model.id, effort: 'low', mode: 'code', repositoryPath: repository }), signal: AbortSignal.timeout(25_000) });
   assert.equal(codingResponse.status, 200);
   const codingEvents = (await codingResponse.text()).trim().split('\n').map(JSON.parse);
+  fixture.off('fixtureToolDeclarations', captureCodingTools);
+  const availableTools = codingTools.flatMap(tool => tool.tools ?? [tool]).map(tool => tool.name);
+  assert(availableTools.includes('view_image'), JSON.stringify(availableTools));
+  assert(availableTools.includes('spawn_agent'), JSON.stringify(availableTools));
   assert(codingEvents.some(event => event.type === 'tool' && event.tool === 'command' && event.status === 'completed'), JSON.stringify(codingEvents));
   assert(codingEvents.some(event => event.type === 'tool' && event.output?.includes('CODE_TEST_OK')), JSON.stringify(codingEvents));
   assert(codingEvents.some(event => event.type === 'tool_output'), JSON.stringify(codingEvents));

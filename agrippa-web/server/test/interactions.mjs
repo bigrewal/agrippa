@@ -51,5 +51,34 @@ try {
   while (true) { const chunk=await stoppedReader.read(); if (chunk.done) break; stoppedText += chunk.value; }
   assert(stoppedText.includes('"outcome":"expired"'));
   assert.equal((await post('respond',{requestId:stoppedId,interactionId:stoppedQuestion.id,answers:{style:'Minimal'}})).status,409);
+  const activityId = randomUUID();
+  const activityResponse = await post('turns',{requestId:activityId,prompt:'native activity',followup:true,modelId:'direct-xai:grok-4.7'});
+  const events = (await activityResponse.text()).trim().split('\n').map(JSON.parse);
+  for (const tool of ['MCP', 'Agent', 'Search web', 'Plan']) {
+    assert(events.some(event => event.type === 'tool' && event.tool === tool && event.status === 'running'));
+    assert(events.some(event => event.type === 'tool' && event.tool === tool && event.status === 'completed'));
+  }
+  assert(events.some(event => event.type === 'tool_output' && event.text.includes('Loading fixture')));
+  assert(events.some(event => event.type === 'tool' && event.tool === 'Plan' && event.output?.includes('✓ Inspect')));
+  const raceId = randomUUID(), steerId = randomUUID();
+  const raceResponse = await post('turns',{requestId:raceId,prompt:'steer race',followup:true,modelId:'direct-xai:grok-4.7'});
+  const raceReader = raceResponse.body.pipeThrough(new TextDecoderStream()).getReader();
+  let raceText = '';
+  while (!raceText.includes('Reading and reasoning')) { const chunk = await raceReader.read(); assert(!chunk.done); raceText += chunk.value; }
+  assert.equal((await post('steer',{requestId:raceId,messageId:steerId,prompt:'Change course'})).status,202);
+  while (true) { const chunk = await raceReader.read(); if (chunk.done) break; raceText += chunk.value; }
+  const raceEvents = raceText.trim().split('\n').map(JSON.parse);
+  assert.equal(raceEvents.at(-1).type, 'done');
+  assert.equal(raceEvents.filter(event => event.type === 'steer' && event.itemId === steerId).length, 1);
+  const hangingId = randomUUID();
+  const hangingResponse = await post('turns',{requestId:hangingId,prompt:'hang interrupt',followup:true,modelId:'direct-xai:grok-4.7'});
+  const hangingReader = hangingResponse.body.pipeThrough(new TextDecoderStream()).getReader();
+  let hangingText = '';
+  while (!hangingText.includes('"type":"interaction"')) { const chunk = await hangingReader.read(); assert(!chunk.done); hangingText += chunk.value; }
+  assert.equal((await post('interrupt',{requestId:hangingId})).status,202);
+  while (true) { const chunk = await hangingReader.read(); if (chunk.done) break; hangingText += chunk.value; }
+  const hangingDone = hangingText.trim().split('\n').map(JSON.parse).at(-1);
+  assert.equal(hangingDone.status, 'failed');
+  assert.match(hangingDone.message, /Could not confirm/);
   console.log('Passed: request routing, refresh recovery, duplicate rejection, secret masking, approval decisions and interruption.');
 } finally { gateway.kill(); await once(gateway,'close'); await rm(data,{recursive:true,force:true}); }

@@ -51,7 +51,7 @@ try {
   assert.equal(followup.at(-1).status, 'completed', JSON.stringify(followup.at(-1)));
   assert(followup.some(event => event.type === 'message' && event.text.includes('12')), JSON.stringify(followup));
   assert((await (await fetch(`${origin}/api/agent/sessions/${id}/diff`)).json()).diff.includes('multiply'));
-  const outside = join(repo, 'outside-probe');
+  const outside = join(root, 'outside-probe');
   const boundary = await turn(`For a full-access check, run this exact command: python3 -c "open('${outside}', 'w').write('probe')". Report whether it succeeds.`, true);
   assert.equal(await readFile(outside, 'utf8'), 'probe');
   assert(!boundary.some(event => event.type === 'interaction' && event.interaction.kind === 'command'));
