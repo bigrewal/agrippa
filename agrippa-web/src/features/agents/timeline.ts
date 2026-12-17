@@ -13,6 +13,7 @@ export interface Message {
   role: 'user' | 'agent' | 'activity' | 'interaction';
   text: string;
   images?: ImageAttachment[];
+  skills?: string[];
   runId?: string;
   entries?: ActivityEntry[];
   finished?: boolean;

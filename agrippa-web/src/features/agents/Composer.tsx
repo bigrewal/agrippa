@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
-import type { AgentCapability, AgentModel, ImageAttachment } from '../../api/agent';
+import type { AgentCapability, AgentModel, AgentSkill, ImageAttachment, McpServer, McpConnectionInput } from '../../api/agent';
 import { Icon } from '../../components/Icon';
 import jiraIcon from '../../assets/jira.svg';
 
@@ -19,6 +19,21 @@ interface ComposerProps {
   steering: boolean;
   validating: boolean;
   capabilities?: AgentCapability[];
+  skills?: AgentSkill[];
+  selectedSkills?: string[];
+  onSelectSkill?: (name: string) => void;
+  onRemoveSkill?: (name: string) => void;
+  mcpServers?: McpServer[];
+  mcpMessage?: string;
+  mcpLoginUrl?: string;
+  onMcpOpen?: () => void;
+  onMcpLogin?: (name: string) => void;
+  onMcpAdd?: (connection: McpConnectionInput) => Promise<boolean>;
+  onMcpRemove?: (name: string) => Promise<boolean>;
+  onMcpRestore?: (name: string) => void;
+  onMcpRefresh?: () => void;
+  goal?: boolean;
+  onGoalChange?: (goal: boolean) => void;
   images?: ImageAttachment[];
   imageError?: string;
   attaching?: boolean;
@@ -35,7 +50,7 @@ function effortLabel(effort: string) {
 
 export function Composer({
   text, onTextChange, onSend, onStop, model, models, onModelChange, homeModelId,
-  effort, onEffortChange, running, stopping, steering, validating, capabilities = [], images = [], imageError, attaching, onAttachImages, onRemoveImage, inline = false, onCancel,
+  effort, onEffortChange, running, stopping, steering, validating, capabilities = [], skills = [], selectedSkills = [], onSelectSkill, onRemoveSkill, mcpServers = [], mcpMessage, mcpLoginUrl, onMcpOpen, onMcpLogin, onMcpAdd, onMcpRemove, onMcpRestore, onMcpRefresh, goal, onGoalChange, images = [], imageError, attaching, onAttachImages, onRemoveImage, inline = false, onCancel,
 }: ComposerProps) {
   const [open, setOpen] = useState(false);
   const [showEfforts, setShowEfforts] = useState(false);
@@ -47,7 +62,21 @@ export function Composer({
   const textRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [contextOpen, setContextOpen] = useState(false);
+  const [contextPage, setContextPage] = useState<'main' | 'mcp'>('main');
+  const [addingMcp, setAddingMcp] = useState(false);
+  const [mcpName, setMcpName] = useState('');
+  const [mcpUrl, setMcpUrl] = useState('');
+  const [mcpClientId, setMcpClientId] = useState('');
+  const [mcpClientSecret, setMcpClientSecret] = useState('');
+  const [mcpScopes, setMcpScopes] = useState('');
+  const [savingMcp, setSavingMcp] = useState(false);
+  const [editingMcp, setEditingMcp] = useState(false);
+  const [hasMcpSecret, setHasMcpSecret] = useState(false);
+  const [removingMcp, setRemovingMcp] = useState<string | null>(null);
   const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [skillMention, setSkillMention] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [skillIndex, setSkillIndex] = useState(0);
+  const matchingSkills = skills.filter(skill => !selectedSkills.includes(skill.name) && skill.name.toLowerCase().includes((skillMention?.query ?? '').toLowerCase()));
   const contextRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
@@ -101,7 +130,7 @@ export function Composer({
   }, [open, modelQuery]);
 
   useLayoutEffect(() => {
-    if (!contextOpen && !mention) return;
+    if (!contextOpen && !mention && !skillMention) return;
     function updatePlacement() {
       const composer = composerRef.current?.getBoundingClientRect();
       const menu = contextMenuRef.current?.getBoundingClientRect();
@@ -113,20 +142,22 @@ export function Composer({
     updatePlacement();
     window.addEventListener('resize', updatePlacement);
     return () => window.removeEventListener('resize', updatePlacement);
-  }, [contextOpen, mention, matches.length]);
+  }, [contextOpen, mention, skillMention, matches.length, matchingSkills.length]);
 
   useEffect(() => {
-    if (!contextOpen && !mention) return;
+    if (!contextOpen && !mention && !skillMention) return;
     function dismiss(event: PointerEvent) {
-      if (!contextRef.current?.contains(event.target as Node)) {
+      if (!contextRef.current?.contains(event.target as Node) && event.target !== textRef.current) {
         setContextOpen(false);
         setMention(null);
+        setSkillMention(null);
       }
     }
     function escape(event: globalThis.KeyboardEvent) {
       if (event.key !== 'Escape') return;
       setContextOpen(false);
       setMention(null);
+      setSkillMention(null);
     }
     document.addEventListener('pointerdown', dismiss);
     document.addEventListener('keydown', escape);
@@ -134,7 +165,15 @@ export function Composer({
       document.removeEventListener('pointerdown', dismiss);
       document.removeEventListener('keydown', escape);
     };
-  }, [contextOpen, mention]);
+  }, [contextOpen, mention, skillMention]);
+
+  function selectSkill(skill: AgentSkill) {
+    if (!skillMention) return;
+    onTextChange(text.slice(0, skillMention.start) + text.slice(skillMention.end));
+    onSelectSkill?.(skill.name);
+    setSkillMention(null);
+    requestAnimationFrame(() => textRef.current?.focus());
+  }
 
   function selectCapability(capability: AgentCapability) {
     const start = mention?.start ?? textRef.current?.selectionStart ?? text.length;
@@ -156,6 +195,13 @@ export function Composer({
   }, [inline, text]);
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (skillMention && event.key === 'Escape') { event.preventDefault(); setSkillMention(null); return; }
+    if (skillMention && matchingSkills.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault(); setSkillIndex(index => (index + (event.key === 'ArrowDown' ? 1 : -1) + matchingSkills.length) % matchingSkills.length); return;
+    }
+    if (skillMention && matchingSkills.length && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault(); selectSkill(matchingSkills[Math.min(skillIndex, matchingSkills.length - 1)]); return;
+    }
     if (mention && event.key === 'Escape') { event.preventDefault(); setMention(null); return; }
     if (mention && matches.length && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
@@ -171,6 +217,7 @@ export function Composer({
 
   return (
     <div ref={composerRef} className={`composer ${inline ? 'inline-composer' : ''}`}>
+      {!inline && (selectedSkills.length > 0 || goal) && <div className="composer-skills">{goal && <span className="composer-skill">Goal<button type="button" aria-label="Remove goal" onClick={() => onGoalChange?.(false)}>×</button></span>}{selectedSkills.map(name => <span key={name} className="composer-skill">{name}<button type="button" aria-label={`Remove skill ${name}`} onClick={() => onRemoveSkill?.(name)}>×</button></span>)}</div>}
       {!inline && images.length > 0 && <div className="composer-images">{images.map((image, index) => <div className="composer-image" key={`${image.name}-${index}`}>
         <img src={image.url} alt={image.name} /><button type="button" aria-label={`Remove ${image.name}`} onClick={() => onRemoveImage?.(index)}>×</button>
       </div>)}</div>}
@@ -188,7 +235,10 @@ export function Composer({
           const value = event.target.value;
           const end = event.target.selectionStart;
           const match = !inline && value.slice(0, end).match(/(?:^|\s)@([\w-]*)$/);
+          const slash = !inline && value.slice(0, end).match(/(?:^|\s)\/([\w-]*)$/);
           setMention(match ? { start: end - match[1].length - 1, end, query: match[1] } : null);
+          setSkillMention(slash ? { start: end - slash[1].length - 1, end, query: slash[1] } : null);
+          setSkillIndex(0);
           setContextOpen(false);
           onTextChange(value);
         }}
@@ -205,9 +255,38 @@ export function Composer({
       {!inline && imageError && <p className="composer-image-error" role="alert">{imageError}</p>}
       <div className="controls">
         {!inline && <div className="context-picker" ref={contextRef}>
-          <button type="button" className="circle" aria-label="Add context and tools" aria-expanded={contextOpen || !!mention} onClick={() => { setMention(null); setContextOpen(!contextOpen); }}><Icon name="plus" /></button>
+          <button type="button" className="circle" aria-label="Add context and tools" aria-expanded={contextOpen || !!mention} onClick={() => { setMention(null); setSkillMention(null); setContextPage('main'); setContextOpen(!contextOpen); }}><Icon name="plus" /></button>
           {(contextOpen || mention) && <div ref={contextMenuRef} className={`context-menu${contextAbove ? ' context-menu-above' : ''}`} role="listbox" aria-label="Available tools">
+            {contextPage === 'mcp' && !mention ? <>
+              <div className="mcp-header"><button type="button" onClick={() => setContextPage('main')}>← <span>Connections</span></button><button type="button" disabled={running} onClick={onMcpRefresh}>Refresh</button></div>
+              {mcpServers.map(server => <div className="mcp-row" key={server.name}><span>{server.name}</span><small>{server.removed ? 'Removed' : server.login?.status === 'pending' ? 'Signing in' : server.runtimeStatus === 'connected' || server.authStatus === 'oAuth' ? 'Connected' : server.authStatus === 'notLoggedIn' || server.runtimeStatus === 'authenticationRequired' ? 'Needs authentication' : server.runtimeStatus || server.authStatus}</small>
+                {server.removed ? <button type="button" disabled={running} onClick={() => onMcpRestore?.(server.name)}>Restore</button> : removingMcp === server.name ? <><button type="button" onClick={() => setRemovingMcp(null)}>Cancel</button><button type="button" disabled={running} onClick={() => { void onMcpRemove?.(server.name).then(ok => { if (ok) setRemovingMcp(null); }); }}>Confirm remove</button></> : <>
+                  {server.authStatus !== 'unsupported' && server.authStatus !== 'bearerToken' && <button type="button" disabled={server.login?.status === 'pending'} onClick={() => onMcpLogin?.(server.name)}>{server.runtimeStatus === 'connected' || server.authStatus === 'oAuth' ? 'Reconnect' : 'Sign in'}</button>}
+                  {server.managed && <button type="button" disabled={running} onClick={() => { setEditingMcp(true); setMcpName(server.name); setMcpUrl(server.url || ''); setMcpClientId(server.clientId || ''); setMcpClientSecret(''); setMcpScopes((server.scopes || []).join(' ')); setHasMcpSecret(!!server.hasClientSecret); setAddingMcp(true); }}>Edit</button>}
+                  <button type="button" disabled={running} aria-label={`Remove ${server.name}`} onClick={() => setRemovingMcp(server.name)}>Remove</button>
+                </>}</div>)}
+              {!mcpServers.length && <div className="context-empty">{mcpMessage || 'No MCP servers configured'}</div>}
+              {mcpServers.length > 0 && mcpMessage && <div className="context-empty">{mcpMessage}</div>}
+              {mcpLoginUrl && <a className="mcp-signin-link" href={mcpLoginUrl} target="_blank" rel="noopener noreferrer">Continue sign in ↗</a>}
+              <button type="button" onClick={() => { setEditingMcp(false); setMcpName(''); setMcpUrl(''); setMcpClientId(''); setMcpClientSecret(''); setMcpScopes(''); setHasMcpSecret(false); setAddingMcp(true); }}>＋ <span>Add MCP server</span></button>
+              {addingMcp && <div className="mcp-dialog-backdrop" onClick={event => { if (event.target === event.currentTarget && !savingMcp) { setAddingMcp(false); setMcpClientSecret(''); } }}>
+                <div className="mcp-dialog" role="dialog" aria-modal="true" aria-labelledby="mcp-dialog-title">
+                  <div className="mcp-dialog-heading"><h2 id="mcp-dialog-title">{editingMcp ? 'Edit MCP server' : 'Add MCP server'}</h2><button type="button" aria-label="Close" onClick={() => { setAddingMcp(false); setMcpClientSecret(''); }}>×</button></div>
+                  <p>{editingMcp ? 'Saving changes disconnects the server. Sign in again to reconnect.' : 'Connect a server to use its tools across chats.'}</p>
+                  <h3>Connection</h3>
+                  <label>Name<input aria-label="Connection name" placeholder="github" disabled={editingMcp} autoComplete="off" value={mcpName} onChange={event => setMcpName(event.target.value)} /></label>
+                  <label>URL<input aria-label="MCP server URL" placeholder="https://mcp.example.com/mcp" autoComplete="off" value={mcpUrl} onChange={event => setMcpUrl(event.target.value)} /></label>
+                  <h3>Authentication</h3>
+                  <label>OAuth client ID<input autoComplete="off" value={mcpClientId} onChange={event => setMcpClientId(event.target.value)} /><small>Optional. For servers that require a registered client.</small></label>
+                  <label>OAuth client secret<input type="password" autoComplete="new-password" placeholder={hasMcpSecret ? 'Stored — leave blank to keep' : ''} value={mcpClientSecret} onChange={event => setMcpClientSecret(event.target.value)} /><small>Stored privately on this computer.</small></label>
+                  <label>OAuth scopes<input autoComplete="off" value={mcpScopes} onChange={event => setMcpScopes(event.target.value)} /><small>Optional. Separate scopes with spaces.</small></label>
+                  {mcpMessage && <div className="mcp-form-message" role="status">{mcpMessage}</div>}
+                  <div className="mcp-dialog-actions"><button type="button" disabled={savingMcp} onClick={() => { setAddingMcp(false); setMcpClientSecret(''); }}>Cancel</button><button type="button" disabled={!mcpName.trim() || !mcpUrl.trim() || (!!mcpClientSecret && !mcpClientId.trim()) || running || savingMcp} onClick={() => { setSavingMcp(true); void onMcpAdd?.({ name: mcpName.trim(), url: mcpUrl.trim(), clientId: mcpClientId.trim(), clientSecret: mcpClientSecret, scopes: mcpScopes.trim(), editing: editingMcp }).then(ok => { if (ok) { setAddingMcp(false); setMcpName(''); setMcpUrl(''); setMcpClientId(''); setMcpClientSecret(''); setMcpScopes(''); } }).finally(() => setSavingMcp(false)); }}>{editingMcp ? 'Save changes' : 'Add server'}</button></div>
+                </div>
+              </div>}
+            </> : <>
             {!mention && <button type="button" role="option" aria-selected="false" disabled={running || attaching} onClick={() => { setContextOpen(false); fileRef.current?.click(); }}><span aria-hidden="true">＋</span><span>Attach images</span></button>}
+            {!mention && <button type="button" role="option" aria-selected={!!goal} disabled={running} onClick={() => { onGoalChange?.(!goal); setContextOpen(false); }}><span>◎</span><span>Goal</span><small>Keep working toward an objective</small></button>}
             <div className="context-heading">Tools</div>
             {matches.map(capability => <button type="button" role="option" aria-selected="false" key={capability.id} onClick={() => selectCapability(capability)} title={`${capability.description} · ${capability.status}`}>
               {capability.id === 'jira' && <img className="context-icon" src={jiraIcon} alt="" />}
@@ -215,6 +294,12 @@ export function Composer({
               {capability.id === 'jira' && <small>Drafts available</small>}
             </button>)}
             {!matches.length && <div className="context-empty">No matching tools</div>}
+            {!mention && <button type="button" role="option" aria-selected="false" onClick={() => { setContextPage('mcp'); onMcpOpen?.(); }}><span>◇</span><span>MCP</span><small>›</small></button>}
+            </>}
+          </div>}
+          {skillMention && <div ref={contextMenuRef} className={`context-menu${contextAbove ? ' context-menu-above' : ''}`} role="listbox" aria-label="Available skills">
+            {matchingSkills.map((skill, index) => <button type="button" role="option" aria-selected={index === Math.min(skillIndex, matchingSkills.length - 1)} key={skill.name} onMouseEnter={() => setSkillIndex(index)} onClick={() => selectSkill(skill)} title={skill.description}><span>◇</span><span>{skill.name}</span></button>)}
+            {!matchingSkills.length && <div className="context-empty">No matching skills</div>}
           </div>}
           <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={event => { if (event.target.files?.length) onAttachImages?.(Array.from(event.target.files)); event.target.value = ''; }} />
         </div>}

@@ -9,6 +9,46 @@ export interface AgentStatus {
 
 export interface AgentCapability { id: string; label: string; description: string; status: string }
 export interface ImageAttachment { name: string; url: string }
+export interface AgentSkill { name: string; description: string }
+export interface McpServer { name: string; authStatus: string; runtimeStatus: string | null; tools: string[]; toolsError: boolean; managed: boolean; url?: string; clientId?: string; hasClientSecret?: boolean; scopes?: string[]; removed?: boolean; login?: { status: string; error?: string | null } | null }
+export interface McpConnectionInput { name: string; url: string; clientId: string; clientSecret: string; scopes: string; editing?: boolean }
+export async function addMcpServer(connection: McpConnectionInput): Promise<void> {
+  const response = await fetch('/api/agent/mcp/servers', { method: connection.editing ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(connection) });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Could not add the connection.');
+}
+
+export async function getMcpServers(): Promise<McpServer[]> {
+  const response = await fetch('/api/agent/mcp/servers');
+  if (!response.ok) throw new Error('Could not load connections.');
+  return (await response.json()).servers;
+}
+export async function reloadMcpServers(sessionId: string): Promise<void> {
+  const response = await fetch(`/api/agent/sessions/${sessionId}/mcp-refresh`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  if (!response.ok) { const result = await response.json(); throw new Error(result.error || 'Could not refresh connections.'); }
+}
+export async function signInMcp(name: string): Promise<string> {
+  const response = await fetch(`/api/agent/mcp/servers/${encodeURIComponent(name)}/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Could not start sign-in.');
+  return result.authorizationUrl;
+}
+export async function removeMcpServer(name: string): Promise<void> {
+  const response = await fetch(`/api/agent/mcp/servers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  if (!response.ok) { const result = await response.json(); throw new Error(result.error || 'Could not remove the connection.'); }
+}
+export async function restoreMcpServer(name: string): Promise<void> {
+  const response = await fetch(`/api/agent/mcp/servers/${encodeURIComponent(name)}/restore`, { method: 'POST' });
+  if (!response.ok) { const result = await response.json(); throw new Error(result.error || 'Could not restore the connection.'); }
+}
+
+export async function discoverSkills(repositoryPath: string, sessionId?: string): Promise<AgentSkill[]> {
+  const response = sessionId
+    ? await fetch(`/api/agent/sessions/${sessionId}/capabilities`)
+    : await fetch('/api/agent/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repositoryPath }) });
+  if (!response.ok) throw new Error('Could not load skills.');
+  return (await response.json()).skills;
+}
 
 export interface AgentModel {
   id: string;
@@ -21,12 +61,14 @@ export interface AgentModel {
 }
 
 export interface AgentInteraction {
-  id: string; kind: 'command' | 'file' | 'question'; itemId: string;
+  id: string; kind: 'command' | 'file' | 'question' | 'elicitation'; itemId: string;
   reason?: string; command?: string; cwd?: string; grantRoot?: string;
   networkApprovalContext?: unknown; additionalPermissions?: unknown; decisions?: string[];
   questions?: { id: string; header: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description: string }[] | null }[];
   isBlocking?: boolean;
+  elicitation?: { mode: 'form' | 'url'; message: string; serverName: string; url?: string; schema?: { required?: string[]; properties: Record<string, { type: string; title?: string; description?: string; enum?: string[]; format?: string }> } };
 }
+export type InteractionResponse = { decision: string } | { answers: Record<string, string> } | { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, string> };
 
 export interface JiraDraft {
   id: string; sessionId: string; runId: string; projectKey: string; issueType: string; summary: string; description: string;
@@ -46,6 +88,7 @@ export type AgentEvent =
   | { type: 'interaction'; interaction: AgentInteraction }
   | { type: 'interaction_resolved'; interactionId: string; outcome: string; summary?: { question: string; answer: string }[] }
   | { type: 'jira_draft'; draft: JiraDraft }
+  | { type: 'goal'; goal: { objective: string; status: string; tokensUsed: number } | null }
   | { type: 'done'; status: 'completed' | 'interrupted' | 'failed'; message?: string };
 
 export interface SavedChatSummary {
@@ -55,7 +98,7 @@ export interface SavedChat extends SavedChatSummary {
   threadId: string | null;
   activeRunId: string | null;
   running: boolean;
-  events: { requestId: string; prompt?: string; images?: ImageAttachment[]; event?: AgentEvent }[];
+  events: { requestId: string; prompt?: string; images?: ImageAttachment[]; skills?: string[]; event?: AgentEvent }[];
 }
 
 export async function listAgentSessions(): Promise<SavedChatSummary[]> {
@@ -159,8 +202,10 @@ export async function streamTurn(
   editOf?: string,
   onAccepted?: () => void,
   images?: ImageAttachment[],
+  skills?: string[],
+  goal?: boolean,
 ) {
-  const response = await post(sessionId, 'turns', { requestId, prompt, followup, modelId, effort, mode, repositoryPath, ...(editOf ? { editOf } : {}), ...(images?.length ? { images } : {}) });
+  const response = await post(sessionId, 'turns', { requestId, prompt, followup, modelId, effort, mode, repositoryPath, ...(editOf ? { editOf } : {}), ...(images?.length ? { images } : {}), ...(skills?.length ? { skills } : {}), ...(goal ? { goal } : {}) });
   if (!response.body || !response.headers.get('content-type')?.includes('application/x-ndjson')) {
     throw new Error('The agent API did not return a stream.');
   }
@@ -197,6 +242,6 @@ export async function steerTurn(sessionId: string, requestId: string, prompt: st
   return messageId;
 }
 
-export async function respondToInteraction(sessionId: string, requestId: string, interactionId: string, response: { decision: string } | { answers: Record<string, string> }) {
+export async function respondToInteraction(sessionId: string, requestId: string, interactionId: string, response: InteractionResponse) {
   await post(sessionId, 'respond', { requestId, interactionId, ...response });
 }

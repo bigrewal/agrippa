@@ -77,9 +77,15 @@ command = "/absolute/path/to/server"
 args = ["--stdio"]
 ```
 
-Configured servers execute with the local gateway's permissions. Restart the gateway after editing the file. The session capability endpoint lists discovered tool names and repository skills after a chat has started. MCP account connection and elicitation controls are not yet available in Agrippa. Local Codex session data and configuration are stored under the private Agrippa data directory.
+Configured servers execute with the local gateway's permissions. Restart the gateway after editing the file. You can also add a remote MCP server under **+ → MCP**; Agrippa stores the URL in its private local data directory. Sign in, reconnect or remove a server from the connection menu, even before starting a chat. Connections and local OAuth credentials are shared across chats in this workspace. Removing a connection deletes its local OAuth credential; it does not revoke access at the provider. Servers from `AGRIPPA_MCP_CONFIG` are disabled locally rather than removed from the external file, and can be restored in the menu. Connection changes apply to existing chats on their next turn. Agrippa waits for active runs to finish before adding or removing servers.
 
-Native multi-agent tools are enabled by default in coding sessions with a compatible Codex build. Set `AGRIPPA_ENABLE_MULTI_AGENT=0` to disable them. A spawned agent does not currently inherit Agrippa's dynamic Jira drafting tool.
+The Add MCP server form accepts an optional registered OAuth client ID, client secret and scopes for servers that do not support dynamic registration. Edit a managed server to change these settings; saving disconnects it and requires sign-in again. Client secrets are saved in the local workspace's private connection configuration (mode 0600) and are not returned in the connection list; they are also included in the private Codex configuration for the hub and chat workers. Removing a managed server removes its locally stored client secret and OAuth token. Externally supplied `AGRIPPA_MCP_CONFIG` files are not modified on removal. The user must manage any provider-side grant or external configuration separately.
+
+This requires the Agrippa-compatible Codex fork with `AGRIPPA_MCP_OAUTH_HOME` support. OAuth credentials are stored in a private workspace directory using Codex's file store; credentials from older per-chat homes are not migrated and may need sign-in again. Local full-access agents can access host files, so this is not a security boundary or an AWS multi-user credential service. Basic MCP form and URL requests appear in the chat; complex schemas and device verification are not supported yet.
+
+Native multi-agent tools are enabled by default in coding sessions with a compatible Codex build. Set `AGRIPPA_ENABLE_MULTI_AGENT=0` to disable them. Spawned agents can use Agrippa's dynamic drafting tools while the parent run is active.
+
+Type `/` in the composer to select an available skill. Select **+ → Goal** before sending an objective to let Codex continue working across turns. Stop pauses the goal. After an interrupted gateway, Agrippa pauses the goal before resuming the chat; there is no separate resume or clear control yet.
 
 ## Image messages
 

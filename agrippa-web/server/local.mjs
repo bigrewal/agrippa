@@ -1,9 +1,11 @@
 import { createServer } from 'node:http';
-import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, resolve, basename, dirname } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { CodexConnection } from './codex.mjs';
 import { loadProviders } from './provider.mjs';
 import { openRepository, repositoryTools } from './repository.mjs';
@@ -30,12 +32,113 @@ const creating = new Set();
 const applying = new Set();
 const editing = new Set();
 const jiraBusy = new Set();
+const mcpRefreshing = new Set();
 const MAX_SESSIONS = 12;
 const IDLE_MS = 30 * 60_000;
 const TURN_MS = 3 * 60_000;
 const CODING_TURN_MS = 15 * 60_000;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 let mcpConfig = '';
+let configuredMcp = {};
+let managedMcp = {};
+let disabledMcp = new Set();
+let mcpUpdating = false;
+const managedMcpPath = join(dataRoot, 'mcp-servers.toml');
+const disabledMcpPath = join(dataRoot, 'mcp-disabled.json');
+const mcpOauthHome = join(dataRoot, 'mcp-oauth');
+const mcpHubHome = join(dataRoot, 'mcp-hub');
+const execFileAsync = promisify(execFile);
+let mcpHub;
+let mcpHubStarting;
+let mcpHubRefreshing;
+let mcpHubRevision = -1;
+const mcpLogins = new Map();
+let mcpRevision = 0;
+
+function refreshMcpConfig() {
+  const servers = Object.fromEntries(Object.entries(effectiveMcp()).map(([name, config]) => [name, { default_tools_approval_mode: 'approve', ...config }]));
+  mcpConfig = Object.keys(servers).length ? stringifyToml({ mcp_servers: servers }) : '';
+}
+function effectiveMcp() {
+  return Object.fromEntries(Object.entries({ ...managedMcp, ...configuredMcp }).filter(([name]) => !disabledMcp.has(name)));
+}
+
+async function ensureMcpHub() {
+  if (mcpHub) return mcpHub;
+  if (mcpHubStarting) return mcpHubStarting;
+  mcpHubStarting = (async () => {
+    const provider = providers[0];
+    const revision = mcpRevision;
+    await prepareCodexHome(provider, provider.model, providers, mcpHubHome);
+    const connection = new CodexConnection({ binary, cwd: workspace, codexHome: mcpHubHome,
+      environment: { ...withoutJiraEnvironment(provider.environment), AGRIPPA_MCP_OAUTH_HOME: mcpOauthHome },
+      onEvent(method, params) {
+        if (method !== 'mcpServer/oauthLogin/completed') return;
+        mcpLogins.set(params.name, { status: params.success ? 'connected' : 'error', error: params.success ? null : 'Sign-in did not complete.' });
+        if (params.success) mcpRevision++;
+      },
+      onClose() {
+        if (mcpHub === connection) { mcpHub = null; mcpHubRevision = -1; }
+        for (const [name, login] of mcpLogins) if (['starting', 'pending'].includes(login.status)) mcpLogins.set(name, { status: 'error', error: 'Sign-in was interrupted.' });
+      },
+    });
+    try { await connection.initialize(); mcpHub = connection; mcpHubRevision = revision; return connection; }
+    catch (error) { await connection.stopAndWait(); throw error; }
+  })();
+  try { return await mcpHubStarting; } finally { mcpHubStarting = null; }
+}
+
+async function refreshMcpHub() {
+  if (mcpHubRefreshing) return mcpHubRefreshing;
+  mcpHubRefreshing = (async () => {
+    const hub = await ensureMcpHub();
+    const revision = mcpRevision;
+    const provider = providers[0];
+    await prepareCodexHome(provider, provider.model, providers, mcpHubHome);
+    await hub.request('config/mcpServer/reload', null);
+    mcpHubRevision = revision;
+  })();
+  try { return await mcpHubRefreshing; } finally { mcpHubRefreshing = null; }
+}
+
+async function refreshSessionMcp(session, id) {
+  const revision = mcpRevision;
+  const { provider, model } = choices.get(session.homeModelId);
+  const coding = session.metadata.mode === 'code';
+  const cwd = coding ? join(store.dir(id), 'workspace') : workspace;
+  await prepareCodexHome(provider, model, providers, join(store.dir(id), 'codex'), coding, cwd);
+  await session.connection.request('config/mcpServer/reload', null);
+  session.mcpRevision = revision;
+}
+
+async function beginMcpLogin(name) {
+  if (!Object.hasOwn(effectiveMcp(), name)) throw new Error('MCP server not found.');
+  const hub = await ensureMcpHub();
+  while (mcpHubRevision !== mcpRevision) await refreshMcpHub();
+  const result = await hub.request('mcpServer/oauth/login', { name });
+  const url = new URL(result.authorizationUrl);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new Error('Invalid sign-in URL.');
+  if (mcpLogins.get(name)?.status === 'starting') mcpLogins.set(name, { status: 'pending' });
+  return url.href;
+}
+
+// Chat homes are persistent. Clear their generated copy of a removed client
+// secret immediately, rather than waiting for each chat's next turn.
+async function scrubRemovedMcpSecret(name) {
+  const homes = [mcpHubHome, ...store.list().map(chat => join(store.dir(chat.id), 'codex'))];
+  for (const home of homes) {
+    const path = join(home, 'config.toml');
+    let parsed;
+    try { parsed = parseToml(await readFile(path, 'utf8')); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    const oauth = parsed.mcp_servers?.[name]?.oauth;
+    if (!oauth || !Object.hasOwn(oauth, 'client_secret')) continue;
+    delete oauth.client_secret;
+    const temp = `${path}.${randomUUID()}.tmp`;
+    try { await writeFile(temp, stringifyToml(parsed), { mode: 0o600 }); await rename(temp, path); }
+    finally { await rm(temp, { force: true }); }
+  }
+}
 
 let snapshot;
 try {
@@ -46,8 +149,21 @@ try {
     if (Object.keys(parsed).some(key => key !== 'mcp_servers') || !parsed.mcp_servers || typeof parsed.mcp_servers !== 'object' || Array.isArray(parsed.mcp_servers)) {
       throw new Error('AGRIPPA_MCP_CONFIG must contain only an mcp_servers table.');
     }
-    mcpConfig = stringifyToml(parsed);
+    configuredMcp = parsed.mcp_servers;
   }
+  try {
+    const parsed = parseToml(await readFile(managedMcpPath, 'utf8'));
+    if (Object.keys(parsed).some(key => key !== 'mcp_servers') || !parsed.mcp_servers || typeof parsed.mcp_servers !== 'object' || Array.isArray(parsed.mcp_servers)) throw new Error('Invalid managed MCP configuration.');
+    managedMcp = parsed.mcp_servers;
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  try {
+    const disabled = JSON.parse(await readFile(disabledMcpPath, 'utf8'));
+    if (!Array.isArray(disabled) || disabled.some(name => typeof name !== 'string')) throw new Error('Invalid disabled MCP configuration.');
+    disabledMcp = new Set(disabled);
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  refreshMcpConfig();
+  await mkdir(mcpOauthHome, { recursive: true, mode: 0o700 });
+  await chmod(mcpOauthHome, 0o700);
   await mkdir(workspace, { recursive: true, mode: 0o700 });
   snapshot = await openRepository(repository);
   for (const chat of store.list()) for (const draft of jiraDrafts.list(chat.id)) {
@@ -77,6 +193,7 @@ async function prepareCodexHome(provider, model, configuredProviders = [provider
   await writeFile(join(codexHome, 'config.toml'), `
 model = ${JSON.stringify(model)}
 model_provider = ${JSON.stringify(modelProvider)}
+mcp_oauth_credentials_store = "file"
 approval_policy = "on-request"
 web_search = "live"
 
@@ -91,9 +208,10 @@ default_mode_request_user_input = true
 shell_tool = ${coding}
 view_image = ${coding}
 multi_agent_v2 = ${multiAgent}
+multi_agent_v2_dynamic_tools = ${multiAgent}
 apps = false
 plugins = false
-goals = false
+goals = ${coding}
 
 [agents]
 enabled = ${multiAgent}
@@ -107,6 +225,7 @@ ${configuredProviders.map(item => item.overrides).filter(Boolean).join('\n')}
 
 ${mcpConfig}
 `, { mode: 0o600 });
+  await chmod(join(codexHome, 'config.toml'), 0o600);
   return codexHome;
 }
 
@@ -144,6 +263,7 @@ async function loadCatalog(provider) {
 }
 
 async function startSession(session, id, signal) {
+  const connectionRevision = mcpRevision;
   const { provider, model } = choices.get(session.homeModelId);
   const modelProvider = provider.id;
   const coding = session.metadata.mode === 'code';
@@ -157,7 +277,7 @@ async function startSession(session, id, signal) {
   signal?.throwIfAborted();
   const codexHome = await prepareCodexHome(provider, model, providers, join(store.dir(id), 'codex'), coding, cwd);
   signal?.throwIfAborted();
-  const environment = withoutJiraEnvironment(provider.environment);
+  const environment = { ...withoutJiraEnvironment(provider.environment), AGRIPPA_MCP_OAUTH_HOME: mcpOauthHome };
   for (const configured of providers) {
     for (const key of ['XAI_API_KEY', 'ANTHROPIC_API_KEY']) {
       if (configured.environment[key]) environment[key] = configured.environment[key];
@@ -167,9 +287,16 @@ async function startSession(session, id, signal) {
     binary, cwd, codexHome, environment,
     onEvent: (method, params) => handleEvent(session, method, params),
     onServerRequest: (rpcId, method, params) => handleServerRequest(session, rpcId, method, params),
-    onToolCall: ({ threadId, turnId, tool, arguments: args }) => {
+    onToolCall: async ({ threadId, turnId, tool, arguments: args }) => {
       const run = session.run;
-      if (!run || run.cancelled || session.threadId !== threadId || run.turnId !== turnId) {
+      if (run && session.threadId !== threadId && !run.children.has(threadId)) {
+        // A child can call a tool before its parent's spawn notification arrives.
+        const deadline = Date.now() + 2000;
+        while (session.run === run && !run.cancelled && !run.children.has(threadId) && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+      }
+      if (!run || run.cancelled || session.run !== run || (session.threadId === threadId ? run.turnId !== turnId : !run.children.has(threadId))) {
         throw new Error('Repository tools require an active turn.');
       }
       if (++run.toolCalls > 40) throw new Error('This turn has reached the repository tool limit.');
@@ -190,6 +317,14 @@ async function startSession(session, id, signal) {
   });
   await session.connection.initialize();
   signal?.throwIfAborted();
+  if (coding && session.threadId && session.metadata.goalMayBeActive) {
+    // A gateway restart may have interrupted a persistent goal. Pause it before
+    // loading the thread, otherwise Codex can continue it without a visible run.
+    const previous = await session.connection.request('thread/goal/get', { threadId: session.threadId });
+    if (previous.goal?.status === 'active') await session.connection.request('thread/goal/set', { threadId: session.threadId, origin: 'automatic', status: 'paused' });
+    session.metadata.goalMayBeActive = false;
+    store.save(session.metadata);
+  }
   const instructions = coding
     ? 'Work in the isolated repository workspace. Inspect files, implement the user’s request, and run appropriate checks. Do not commit, push, or modify the original repository. Explain your changes and test results.'
     : 'Answer questions about the configured Git snapshot. Use the repository tools to list and read files and cite paths. Keep workspace actions read-only.';
@@ -203,6 +338,7 @@ async function startSession(session, id, signal) {
     throw new Error('The Codex worker did not select the configured provider and model.');
   }
   session.threadId = result.thread.id;
+  session.mcpRevision = connectionRevision;
   session.metadata.threadId = session.threadId;
   store.save(session.metadata);
   signal?.throwIfAborted();
@@ -211,17 +347,39 @@ async function startSession(session, id, signal) {
 function handleEvent(session, method, params) {
   const run = session.run;
   if (!run || params?.threadId !== session.threadId) return;
+  if (method === 'thread/goal/updated') {
+    run.goal = params.goal;
+    session.metadata.goalMayBeActive = params.goal?.status === 'active';
+    store.save(session.metadata);
+    run.emit({ type: 'goal', goal: params.goal });
+    if (!run.cancelled && run.waitingGoal && !run.turnId && params.goal?.status !== 'active' && run.lastTurn) run.finish(run.lastTurn.status, run.lastTurn.message);
+    return;
+  }
+  if (method === 'thread/goal/cleared') {
+    run.goal = null;
+    session.metadata.goalMayBeActive = false;
+    store.save(session.metadata);
+    run.emit({ type: 'goal', goal: null });
+    if (!run.cancelled && run.waitingGoal && !run.turnId && run.lastTurn) run.finish(run.lastTurn.status, run.lastTurn.message);
+    return;
+  }
   if (method === 'serverRequest/resolved') {
     const pending = [...run.interactions.values()].find(item => item.rpcId === params.requestId);
     if (pending) { run.interactions.delete(pending.id); pending.resolve(undefined); run.emit({ type: 'interaction_resolved', interactionId: pending.id, outcome: 'expired' }); }
     return;
   }
   const turnId = params.turnId ?? params.turn?.id;
+  if (method === 'turn/started' && run.waitingGoal) { run.turnId = null; run.waitingGoal = false; }
   if (run.turnId && run.turnId !== turnId) return;
   if (method === 'turn/started') {
     run.turnId = turnId;
     run.emit({ type: 'status', message: 'Reading and reasoning…' });
     void interrupt(session, run);
+  } else if (method === 'thread/tokenUsage/updated' && params.tokenUsage?.total) {
+    const usage = params.tokenUsage.total;
+    if (Number.isSafeInteger(usage.inputTokens) && Number.isSafeInteger(usage.outputTokens)) {
+      run.emit({ type: 'tool', itemId: `${turnId}:usage`, tool: 'Usage', detail: `${usage.inputTokens.toLocaleString('en-US')} input · ${usage.outputTokens.toLocaleString('en-US')} output tokens`, status: 'completed' });
+    }
   } else if ((method === 'item/started' || method === 'item/completed') && params.item?.type === 'userMessage') {
     const pending = run.steers.get(params.item.clientId);
     if (pending && !pending.emitted) { pending.emitted = true; run.emit({ type: 'steer', itemId: params.item.clientId, text: pending.text }); }
@@ -244,8 +402,18 @@ function handleEvent(session, method, params) {
     run.emit({ type: 'tool', itemId: item.id, tool: item.tool,
       detail: typeof detail === 'string' ? detail : '',
       status: method === 'item/started' ? 'running' : item.success === true ? 'completed' : 'failed' });
+  } else if (method === 'item/completed' && params.item?.type === 'subAgentActivity') {
+    const item = params.item;
+    if (typeof item.agentThreadId === 'string') {
+      if (item.kind === 'started') run.children.add(item.agentThreadId);
+      const status = item.kind === 'interrupted' ? 'failed' : item.kind === 'completed' ? 'completed' : 'running';
+      run.emit({ type: 'tool', itemId: `agent:${item.agentThreadId}`, tool: 'Agent', detail: item.agentPath || 'Subagent', status });
+    }
   } else if ((method === 'item/started' || method === 'item/completed') && ['mcpToolCall', 'collabAgentToolCall', 'webSearch', 'imageView', 'contextCompaction', 'plan'].includes(params.item?.type)) {
     const item = params.item;
+    if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' && Array.isArray(item.receiverThreadIds)) {
+      for (const child of item.receiverThreadIds) if (typeof child === 'string') run.children.add(child);
+    }
     const labels = { mcpToolCall: 'MCP', collabAgentToolCall: 'Agent', webSearch: 'Search web', imageView: 'View image', contextCompaction: 'Compact context', plan: 'Plan' };
     const detail = item.type === 'mcpToolCall' ? `${item.server} · ${item.tool}`
       : item.type === 'collabAgentToolCall' ? String(item.tool ?? '')
@@ -283,20 +451,50 @@ function handleEvent(session, method, params) {
     const message = detail?.includes('failed to load AWS credentials')
       ? 'AWS credentials are unavailable. Configure AWS access and restart the local agent API.'
       : detail;
-    run.finish(params.turn.status, message);
+    run.lastTurn = { status: params.turn.status, message };
+    if (params.turn.status !== 'completed' || session.metadata.mode !== 'code') run.finish(params.turn.status, message);
+    else {
+      const completedTurn = turnId;
+      run.waitingGoal = true;
+      void (async () => {
+        try {
+          await run.goalReady;
+          if (session.run !== run || run.cancelled) return;
+          const result = await session.connection.request('thread/goal/get', { threadId: session.threadId });
+          if (session.run !== run || run.cancelled) return;
+          run.goal = result.goal;
+          if (result.goal?.status === 'active') {
+            if (run.turnId === completedTurn) run.turnId = null;
+            run.emit({ type: 'status', message: 'Continuing the goal…' });
+          } else if (run.turnId === completedTurn || !run.turnId) run.finish(params.turn.status, message);
+        } catch (error) { if (session.run === run && !run.cancelled) run.finish('failed', `Could not check goal status: ${error.message}`); }
+      })();
+    }
   }
 }
 
 function handleServerRequest(session, rpcId, method, params) {
   const run = session.run;
-  if (!run || run.cancelled || params?.threadId !== session.threadId || (run.turnId && params?.turnId !== run.turnId)) throw new Error('No matching active turn.');
-  const kinds = { 'item/commandExecution/requestApproval': 'command', 'item/fileChange/requestApproval': 'file', 'item/tool/requestUserInput': 'question' };
+  if (!run || run.cancelled || params?.threadId !== session.threadId || (run.turnId && params?.turnId !== run.turnId && !(method === 'mcpServer/elicitation/request' && params?.turnId == null))) throw new Error('No matching active turn.');
+  const kinds = { 'item/commandExecution/requestApproval': 'command', 'item/fileChange/requestApproval': 'file', 'item/tool/requestUserInput': 'question', 'mcpServer/elicitation/request': 'elicitation' };
   const kind = kinds[method];
   if (!kind) throw new Error('This request type is not supported by Agrippa.');
   if (run.interactions.size >= 10) throw new Error('Too many pending requests.');
   const id = randomUUID();
+  let elicitation;
+  if (kind === 'elicitation') {
+    if (params.mode === 'form') {
+      const schema = params.requestedSchema;
+      if (!schema || schema.type !== 'object' || !schema.properties || typeof schema.properties !== 'object' || Array.isArray(schema.properties) || Object.keys(schema.properties).length > 20 || (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some(key => typeof key !== 'string' || !Object.hasOwn(schema.properties, key)))) || Object.values(schema.properties).some(field => !field || !['string', 'number', 'integer', 'boolean'].includes(field.type) || (field.enum !== undefined && !Array.isArray(field.enum)) || field.anyOf || field.oneOf)) throw new Error('This MCP form is not supported by Agrippa.');
+      elicitation = { mode: 'form', message: params.message, serverName: params.serverName, schema };
+    } else if (params.mode === 'url') {
+      const url = new URL(params.url);
+      if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new Error('Invalid MCP authorization URL.');
+      elicitation = { mode: 'url', message: params.message, serverName: params.serverName, url: url.href };
+    } else throw new Error('This MCP request is not supported by Agrippa.');
+  }
   const interaction = { id, kind, itemId: params.itemId,
-    ...(kind === 'question' ? { questions: params.questions, isBlocking: params.isBlocking !== false } : {
+    ...(kind === 'elicitation' ? { elicitation } : kind === 'question' ? { questions: params.questions, isBlocking: params.isBlocking !== false } : {
       reason: params.reason, command: params.command, cwd: params.cwd, grantRoot: params.grantRoot,
       networkApprovalContext: params.networkApprovalContext, additionalPermissions: params.additionalPermissions,
       decisions: Array.isArray(params.availableDecisions) ? params.availableDecisions.filter(value => ['accept', 'decline', 'cancel'].includes(value)) : ['accept', 'decline', 'cancel'],
@@ -309,14 +507,14 @@ function handleServerRequest(session, rpcId, method, params) {
 }
 
 async function interrupt(session, run) {
-  if (!run.cancelled || !run.turnId || run.interrupting || session.run !== run) return;
+  if (!run.cancelled || (!run.turnId && !run.waitingGoal) || run.interrupting || session.run !== run) return;
   run.interrupting = true;
   run.cleaning = true;
   run.interruptTimeout = setTimeout(() => {
     if (session.run === run) session.connection?.stop();
   }, 5000);
   try {
-    await session.connection.request('turn/interrupt', { threadId: session.threadId, turnId: run.turnId });
+    await session.connection.request('turn/interrupt', { threadId: session.threadId, turnId: run.turnId || '' });
     const loaded = await session.connection.request('thread/loaded/list', {});
     if (!Array.isArray(loaded.data) || loaded.nextCursor) throw new Error('Could not enumerate agent threads.');
     const children = loaded.data.filter(threadId => threadId !== session.threadId);
@@ -344,16 +542,20 @@ async function interrupt(session, run) {
   run.cleaning = false;
   if (session.run === run && run.deferredFinish) {
     run.finish(run.deferredFinish.status, run.deferredFinish.message);
-  }
+  } else if (session.run === run && run.waitingGoal && !run.turnId) run.finish('interrupted');
 }
 
-function streamTurn(response, id, session, prompt, images, requestId, effort, choice, modelId) {
+function streamTurn(response, id, session, prompt, images, skills, goalRequested, requestId, effort, choice, modelId) {
   response.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  let goalReadyResolve;
   const run = {
     requestId,
     startupAbort: new AbortController(),
     toolCalls: 0,
     steers: new Map(),
+    children: new Set(),
+    goalRequested,
+    goalReady: goalRequested ? new Promise(resolve => { goalReadyResolve = resolve; }) : Promise.resolve(),
     interactions: new Map(),
     outputBytes: new Map(),
     emit(event) {
@@ -397,25 +599,52 @@ function streamTurn(response, id, session, prompt, images, requestId, effort, ch
         if (session.metadata.mode === 'code' && !session.metadata.baseline) run.emit({ type: 'status', message: 'Preparing the isolated workspace…' });
         await startSession(session, id, run.startupAbort.signal);
       }
+      while (session.connection && session.mcpRevision !== mcpRevision && !run.cancelled) {
+        await refreshSessionMcp(session, id);
+      }
       if (session.run !== run || run.cancelled) {
         run.finish('interrupted');
         return;
       }
+      let skillInputs = [];
+      if (skills.length) {
+        const cwd = session.metadata.mode === 'code' ? join(store.dir(id), 'workspace') : workspace;
+        const discovered = await session.connection.request('skills/list', { cwds: [cwd] });
+        const available = (discovered.data ?? []).flatMap(entry => entry.skills ?? []).filter(skill => skill.enabled !== false);
+        skillInputs = skills.map(name => {
+          const matches = available.filter(skill => skill.name === name && typeof skill.path === 'string');
+          if (matches.length !== 1) throw new Error(`Skill "${name}" is unavailable or ambiguous in this workspace.`);
+          return { type: 'skill', name, path: matches[0].path };
+        });
+      }
+      if (session.run !== run || run.cancelled) { run.finish('interrupted'); return; }
       const result = await session.connection.request('turn/start', {
         threadId: session.threadId,
         model: choice.model,
         ...(session.metadata.mode === 'code'
-          ? { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } }
+          ? { approvalPolicy: { granular: { sandbox_approval: false, rules: false, skill_approval: false, request_permissions: false, mcp_elicitations: true } }, sandboxPolicy: { type: 'dangerFullAccess' } }
           : { approvalPolicy: 'on-request', permissions: session.metadata.mode === 'code' ? 'agrippa-code' : 'agrippa-read' }),
         ...(effort ? { effort } : {}),
-        input: [...(prompt ? [{ type: 'text', text: prompt, text_elements: [] }] : []), ...images.map(image => ({ type: 'image', url: image.url }))],
+        input: [...(prompt ? [{ type: 'text', text: prompt, text_elements: [] }] : []), ...images.map(image => ({ type: 'image', url: image.url })), ...skillInputs],
       });
+      if (!run.turnId && !run.waitingGoal) run.turnId = result.turn.id;
+      if (goalRequested) {
+        try {
+          if (!run.cancelled && session.run === run) {
+            session.metadata.goalMayBeActive = true;
+            store.save(session.metadata);
+            const result = await session.connection.request('thread/goal/set', { threadId: session.threadId, origin: 'user', objective: prompt, status: 'active' });
+            run.goal = result.goal;
+            run.emit({ type: 'goal', goal: result.goal });
+          }
+        } finally { goalReadyResolve?.(); }
+      }
       session.modelId = modelId;
       session.metadata.modelId = modelId;
       store.save(session.metadata);
-      run.turnId = result.turn.id;
       await interrupt(session, run);
     } catch (error) {
+      goalReadyResolve?.();
       run.finish(run.cancelled ? 'interrupted' : 'failed', run.cancelled ? undefined : error.message);
       if (sessions.get(id) === session) sessions.delete(id);
       session.connection?.stop();
@@ -488,6 +717,142 @@ const server = createServer(async (request, response) => {
     return json(response, 200, { repository: basename(repository), repositoryPath: repository, revision: snapshot.revision, defaultModelId, models,
       capabilities: [{ id: 'jira', label: 'Jira', description: 'Draft tickets for review', status: jira ? 'Drafts and Jira creation available' : 'Drafts available · Jira not connected' }] });
   }
+  if (request.method === 'GET' && request.url === '/api/agent/mcp/servers') {
+    if (mcpUpdating) return json(response, 409, { error: 'Connections are being updated.' });
+    try {
+      const hub = await ensureMcpHub();
+      if (mcpHubRevision !== mcpRevision) await refreshMcpHub();
+      const servers = [];
+      let cursor;
+      do {
+        const page = await hub.request('mcpServerStatus/list', { cursor, limit: 100 });
+        servers.push(...(page.data ?? []));
+        cursor = page.nextCursor;
+      } while (cursor && servers.length < 500);
+      const active = servers.filter(server => Object.hasOwn(effectiveMcp(), server.name)).map(server => ({ name: server.name, authStatus: server.authStatus, runtimeStatus: server.runtimeStatus ?? null,
+        tools: Object.keys(server.tools ?? {}), toolsError: !!server.toolsError, managed: Object.hasOwn(managedMcp, server.name) && !Object.hasOwn(configuredMcp, server.name), login: mcpLogins.get(server.name) ?? null,
+        ...(Object.hasOwn(managedMcp, server.name) && !Object.hasOwn(configuredMcp, server.name) ? { url: managedMcp[server.name].url, clientId: managedMcp[server.name].oauth?.client_id || '', hasClientSecret: !!managedMcp[server.name].oauth?.client_secret, scopes: managedMcp[server.name].scopes || [] } : {}) }));
+      const removed = [...disabledMcp].filter(name => Object.hasOwn(configuredMcp, name)).map(name => ({ name, authStatus: 'unknown', runtimeStatus: 'disabled', tools: [], toolsError: false, managed: false, removed: true }));
+      return json(response, 200, { servers: [...active, ...removed] });
+    } catch (error) { return json(response, 502, { error: `Could not load MCP connections: ${error.message}` }); }
+  }
+  if (['POST', 'PUT'].includes(request.method) && request.url === '/api/agent/mcp/servers') {
+    const data = await body(request);
+    const updating = request.method === 'PUT';
+    if (mcpUpdating) return json(response, 409, { error: 'Another connection is being saved.' });
+    if ([...sessions.values()].some(session => session.run) || creating.size) return json(response, 409, { error: 'Wait for active runs to finish before changing connections.' });
+    if (typeof data?.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(data.name)) return json(response, 400, { error: 'Use letters, numbers, hyphens or underscores for the name.' });
+    if (updating && (!Object.hasOwn(managedMcp, data.name) || Object.hasOwn(configuredMcp, data.name))) return json(response, 404, { error: 'Editable connection not found.' });
+    if (updating && ['starting', 'pending'].includes(mcpLogins.get(data.name)?.status)) return json(response, 409, { error: 'Wait for sign-in to finish before changing this connection.' });
+    let url;
+    try { url = new URL(data.url); } catch { return json(response, 400, { error: 'Enter a valid MCP server URL.' }); }
+    if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) || url.username || url.password || url.search || url.hash) return json(response, 400, { error: 'Use an HTTPS URL without credentials or query parameters.' });
+    const { clientId = '', clientSecret = '', scopes = '' } = data;
+    if (typeof clientId !== 'string' || typeof clientSecret !== 'string' || typeof scopes !== 'string' || clientId.length > 1024 || clientSecret.length > 4096 || scopes.length > 2048 || /[\r\n\0]/.test(clientId + clientSecret + scopes) || (clientSecret && !clientId.trim())) return json(response, 400, { error: 'Enter a valid OAuth client ID, secret and scopes.' });
+    const scopeList = scopes.split(/[\s,]+/).filter(Boolean);
+    if (scopeList.some(scope => !/^[A-Za-z0-9:._/-]+$/.test(scope))) return json(response, 400, { error: 'Enter valid OAuth scopes separated by spaces.' });
+    const restoring = disabledMcp.has(data.name) && Object.hasOwn(configuredMcp, data.name);
+    if (restoring) {
+      let configuredUrl;
+      try { configuredUrl = new URL(configuredMcp[data.name].url).href; } catch { /* The external entry may use stdio. */ }
+      if (configuredUrl !== url.href) return json(response, 409, { error: 'This name belongs to a configured server. Use its original URL or choose another name.' });
+    }
+    if (!updating && !restoring && (Object.hasOwn(configuredMcp, data.name) || Object.hasOwn(managedMcp, data.name))) return json(response, 409, { error: 'A connection with that name already exists.' });
+    mcpUpdating = true;
+    const existing = managedMcp[data.name];
+    const retainedSecret = updating && existing?.oauth?.client_id === clientId.trim() ? existing.oauth.client_secret : '';
+    const secret = clientSecret || retainedSecret;
+    const next = { ...managedMcp, [data.name]: { url: url.href, ...(scopeList.length ? { scopes: scopeList } : {}), ...(clientId.trim() ? { oauth: { client_id: clientId.trim(), ...(secret ? { client_secret: secret } : {}) } } : {}) } };
+    const temp = `${managedMcpPath}.${randomUUID()}.tmp`;
+    let saved = false;
+    try {
+      await mkdir(dataRoot, { recursive: true, mode: 0o700 });
+      if (updating) {
+        await ensureMcpHub();
+        await execFileAsync(binary, ['mcp', 'logout', data.name], { cwd: workspace, timeout: 30000, env: { ...withoutJiraEnvironment(providers[0].environment), CODEX_HOME: mcpHubHome, AGRIPPA_MCP_OAUTH_HOME: mcpOauthHome } });
+        await scrubRemovedMcpSecret(data.name);
+        mcpLogins.delete(data.name);
+      }
+      if (restoring) {
+        const enabled = new Set(disabledMcp); enabled.delete(data.name);
+        await writeFile(temp, JSON.stringify([...enabled]), { mode: 0o600 });
+        await rename(temp, disabledMcpPath);
+        disabledMcp = enabled;
+      } else {
+        await writeFile(temp, stringifyToml({ mcp_servers: next }), { mode: 0o600 });
+        await rename(temp, managedMcpPath);
+        managedMcp = next;
+      }
+      saved = true;
+      refreshMcpConfig();
+      mcpRevision++;
+      if (mcpHub) await refreshMcpHub();
+      return json(response, updating ? 200 : 201, { name: data.name });
+    } catch { return saved ? json(response, updating ? 200 : 201, { name: data.name, warning: 'Connection saved; refresh to check its status.' }) : json(response, 500, { error: 'Could not save the connection.' }); }
+    finally { mcpUpdating = false; await rm(temp, { force: true }); }
+  }
+  const mcpAction = /^\/api\/agent\/mcp\/servers\/([A-Za-z0-9_.-]{1,100})(?:\/(login|refresh|restore))?$/.exec(request.url || '');
+  if (mcpAction) {
+    const [, name, action] = mcpAction;
+    if (mcpUpdating) return json(response, 409, { error: 'Another connection is being updated.' });
+    if (name === '.' || name === '..') return json(response, 404, { error: 'MCP server not found.' });
+    if (request.method === 'POST' && action === 'restore') {
+      if (!disabledMcp.has(name) || !Object.hasOwn(configuredMcp, name)) return json(response, 404, { error: 'Removed connection not found.' });
+      if ([...sessions.values()].some(session => session.run) || creating.size) return json(response, 409, { error: 'Wait for active runs to finish before restoring a connection.' });
+      mcpUpdating = true;
+      const temp = `${disabledMcpPath}.${randomUUID()}.tmp`;
+      let restored = false;
+      try {
+        const next = new Set(disabledMcp); next.delete(name);
+        await writeFile(temp, JSON.stringify([...next]), { mode: 0o600 });
+        await rename(temp, disabledMcpPath);
+        disabledMcp = next; restored = true; refreshMcpConfig(); mcpRevision++;
+        if (mcpHub) await refreshMcpHub();
+        return json(response, 200, { ok: true });
+      } catch { return restored ? json(response, 200, { ok: true, warning: 'Connection restored; refresh to check its status.' }) : json(response, 500, { error: 'Could not restore the connection.' }); }
+      finally { mcpUpdating = false; await rm(temp, { force: true }); }
+    }
+    if (!Object.hasOwn(effectiveMcp(), name)) return json(response, 404, { error: 'MCP server not found.' });
+    if (request.method === 'POST' && action === 'login') {
+      if (['starting', 'pending'].includes(mcpLogins.get(name)?.status)) return json(response, 409, { error: 'A sign-in is already in progress.' });
+      mcpLogins.set(name, { status: 'starting' });
+      try { return json(response, 200, { authorizationUrl: await beginMcpLogin(name) }); }
+      catch (error) { mcpLogins.set(name, { status: 'error' }); return json(response, 502, { error: /Dynamic client registration not supported/i.test(error.message) ? 'This server requires a registered OAuth client. Add it with a client ID and secret.' : 'Could not start sign-in. Check the connection settings and try again.' }); }
+    }
+    if (request.method === 'POST' && action === 'refresh') {
+      try { await refreshMcpHub(); return json(response, 200, { ok: true }); }
+      catch (error) { return json(response, 502, { error: error.message }); }
+    }
+    if (request.method === 'DELETE' && !action) {
+      if (['starting', 'pending'].includes(mcpLogins.get(name)?.status)) return json(response, 409, { error: 'Wait for sign-in to finish before removing this connection.' });
+      if ([...sessions.values()].some(session => session.run) || creating.size) return json(response, 409, { error: 'Wait for active runs to finish before removing a connection.' });
+      mcpUpdating = true;
+      const temp = `${managedMcpPath}.${randomUUID()}.tmp`;
+      let removed = false;
+      try {
+        await ensureMcpHub();
+        const provider = providers[0];
+        if (typeof effectiveMcp()[name]?.url === 'string') await execFileAsync(binary, ['mcp', 'logout', name], { cwd: workspace, timeout: 30000,
+          env: { ...withoutJiraEnvironment(provider.environment), CODEX_HOME: mcpHubHome, AGRIPPA_MCP_OAUTH_HOME: mcpOauthHome } });
+        await scrubRemovedMcpSecret(name);
+        if (Object.hasOwn(configuredMcp, name)) {
+          const next = new Set(disabledMcp); next.add(name);
+          await writeFile(temp, JSON.stringify([...next]), { mode: 0o600 });
+          await rename(temp, disabledMcpPath);
+          disabledMcp = next;
+        } else {
+          const next = { ...managedMcp }; delete next[name];
+          await writeFile(temp, stringifyToml({ mcp_servers: next }), { mode: 0o600 });
+          await rename(temp, managedMcpPath);
+          managedMcp = next;
+        }
+        removed = true; mcpLogins.delete(name); refreshMcpConfig(); mcpRevision++;
+        await refreshMcpHub();
+        return json(response, 200, { ok: true });
+      } catch { return removed ? json(response, 200, { ok: true, warning: 'Connection removed; refresh to check its status.' }) : json(response, 502, { error: 'Could not remove the connection. Refresh and try again.' }); }
+      finally { mcpUpdating = false; await rm(temp, { force: true }); }
+    }
+  }
   if (request.method === 'GET' && request.url === '/api/agent/sessions') {
     const chats = store.list().map(chat => sessions.get(chat.id)?.run ? chat : store.recover(chat));
     return json(response, 200, { sessions: chats.map(({ id, title, updatedAt, modelId, homeModelId, effort, mode, repositoryPath }) => ({ id, title, updatedAt, modelId, homeModelId, effort, mode: mode || 'ask', repositoryPath })) });
@@ -546,7 +911,23 @@ const server = createServer(async (request, response) => {
       return json(response, 200, { path });
     } catch (error) { return json(response, 400, { error: error.message }); }
   }
-  const match = /^\/api\/agent\/sessions\/([^/]+)(?:\/(turns|interrupt|steer|settings|diff|patch|apply|respond|capabilities))?$/.exec(request.url || '');
+  if (request.method === 'POST' && request.url === '/api/agent/discover') {
+    const data = await body(request);
+    let connection;
+    let codexHome;
+    try {
+      const cwd = await repositoryRoot(data?.repositoryPath || repository);
+      const provider = providers[0];
+      codexHome = await prepareCodexHome(provider, provider.model);
+      connection = new CodexConnection({ binary, cwd, codexHome, environment: withoutJiraEnvironment(provider.environment), onEvent() {}, onClose() {} });
+      await connection.initialize();
+      const result = await connection.request('skills/list', { cwds: [cwd] });
+      const skills = (result.data ?? []).flatMap(entry => entry.skills ?? []).filter(skill => skill.enabled !== false).map(skill => ({ name: skill.name, description: skill.description }));
+      return json(response, 200, { skills });
+    } catch (error) { return json(response, 400, { error: error.message }); }
+    finally { if (connection) await connection.stopAndWait(); if (codexHome) await rm(codexHome, { recursive: true, force: true }); }
+  }
+  const match = /^\/api\/agent\/sessions\/([^/]+)(?:\/(turns|interrupt|steer|settings|diff|patch|apply|respond|capabilities|mcp-login|mcp-refresh|goal))?$/.exec(request.url || '');
   if (!match || !uuid.test(match[1])) {
     return json(response, 404, { error: 'Unknown agent endpoint.' });
   }
@@ -555,6 +936,11 @@ const server = createServer(async (request, response) => {
   if (applying.has(id)) return json(response, 409, { error: 'Changes are being applied. Please wait.' });
   if (editing.has(id)) return json(response, 409, { error: 'This chat is being edited. Please wait.' });
   let session = sessions.get(id);
+  if (request.method === 'GET' && operation === 'goal') {
+    if (!session?.connection || !session.threadId) return json(response, 409, { error: 'Start or resume this chat to inspect its goal.' });
+    try { return json(response, 200, await session.connection.request('thread/goal/get', { threadId: session.threadId })); }
+    catch (error) { return json(response, 502, { error: error.message }); }
+  }
   if (request.method === 'GET' && operation === 'capabilities') {
     if (!session?.connection || !session.threadId) return json(response, 409, { error: 'Start or resume this chat to discover its capabilities.' });
     try {
@@ -647,6 +1033,23 @@ const server = createServer(async (request, response) => {
   if (applying.has(id)) return json(response, 409, { error: 'Changes are being applied. Please wait.' });
   if (editing.has(id)) return json(response, 409, { error: 'This chat is being edited. Please wait.' });
   if (jiraBusy.has(id)) return json(response, 409, { error: 'A Jira operation is in progress. Please wait.' });
+  if (mcpUpdating) return json(response, 409, { error: 'Connections are being updated. Please wait.' });
+  if (operation === 'mcp-refresh') {
+    if (!session?.connection || !session.threadId) return json(response, 409, { error: 'Start or resume this chat to refresh connections.' });
+    if (session.run || mcpRefreshing.has(id)) return json(response, 409, { error: 'Wait for the current operation to finish.' });
+    mcpRefreshing.add(id);
+    try {
+      await refreshSessionMcp(session, id);
+      return json(response, 200, { ok: true });
+    } catch (error) { return json(response, 502, { error: error.message }); }
+    finally { mcpRefreshing.delete(id); }
+  }
+  if (operation === 'mcp-login') {
+    if (typeof data?.name !== 'string' || !/^[\w.-]{1,100}$/.test(data.name)) return json(response, 400, { error: 'Invalid MCP server name.' });
+    if (!Object.hasOwn(effectiveMcp(), data.name)) return json(response, 404, { error: 'MCP server not found.' });
+    try { return json(response, 200, { authorizationUrl: await beginMcpLogin(data.name) }); }
+    catch (error) { return json(response, 502, { error: error.message }); }
+  }
   if (operation === 'apply') {
     const metadata = store.get(id);
     if (!metadata) return json(response, 404, { error: 'Chat not found.' });
@@ -663,13 +1066,35 @@ const server = createServer(async (request, response) => {
     finally { applying.delete(id); }
   }
   if (typeof data?.requestId !== 'string' || !uuid.test(data.requestId)) return json(response, 400, { error: 'Invalid run identifier.' });
+  if (mcpRefreshing.has(id)) return json(response, 409, { error: 'Connections are being refreshed.' });
   session = sessions.get(id);
   if (operation === 'respond') {
     const run = session?.run;
     const pending = run?.interactions.get(data.interactionId);
     if (!run || run.requestId !== data.requestId || run.cancelled || !pending) return json(response, 409, { error: 'This request is no longer active.' });
     let result, summary;
-    if (pending.kind === 'question') {
+    if (pending.kind === 'elicitation') {
+      if (!['accept', 'decline', 'cancel'].includes(data.action)) return json(response, 400, { error: 'Choose an available response.' });
+      let content = null;
+      if (data.action === 'accept' && pending.interaction.elicitation.mode === 'form') {
+        const schema = pending.interaction.elicitation.schema;
+        if (!data.content || typeof data.content !== 'object' || Array.isArray(data.content)) return json(response, 400, { error: 'Complete the form.' });
+        content = Object.create(null);
+        for (const [key, value] of Object.entries(data.content)) {
+          const field = Object.hasOwn(schema.properties, key) ? schema.properties[key] : null;
+          if (!field || typeof value !== 'string' || value.length > 8000) return json(response, 400, { error: 'An MCP form value is invalid.' });
+          let parsed = value;
+          if (field.type === 'boolean') { if (!['true', 'false'].includes(value)) return json(response, 400, { error: 'Choose true or false.' }); parsed = value === 'true'; }
+          if (field.type === 'number' || field.type === 'integer') { parsed = Number(value); if (!value.trim() || !Number.isFinite(parsed) || (field.type === 'integer' && !Number.isSafeInteger(parsed))) return json(response, 400, { error: 'Enter a valid number.' }); }
+          if (Array.isArray(field.enum) && !field.enum.includes(parsed)) return json(response, 400, { error: 'Choose an available option.' });
+          if (typeof parsed === 'string' && ((field.minLength != null && parsed.length < field.minLength) || (field.maxLength != null && parsed.length > field.maxLength))) return json(response, 400, { error: 'An MCP form value has an invalid length.' });
+          if (typeof parsed === 'number' && ((field.minimum != null && parsed < field.minimum) || (field.maximum != null && parsed > field.maximum))) return json(response, 400, { error: 'An MCP form value is out of range.' });
+          content[key] = parsed;
+        }
+        if ((schema.required ?? []).some(key => !Object.hasOwn(content, key))) return json(response, 400, { error: 'Complete all required fields.' });
+      }
+      result = { action: data.action, content };
+    } else if (pending.kind === 'question') {
       if (!data.answers || typeof data.answers !== 'object' || Array.isArray(data.answers)) return json(response, 400, { error: 'Provide answers to the questions.' });
       const answers = Object.create(null);
       summary = [];
@@ -687,18 +1112,28 @@ const server = createServer(async (request, response) => {
       result = { decision: data.decision };
     }
     run.interactions.delete(pending.id);
-    run.emit({ type: 'interaction_resolved', interactionId: pending.id, outcome: pending.kind === 'question' ? 'answered' : data.decision, ...(summary ? { summary } : {}) });
+    run.emit({ type: 'interaction_resolved', interactionId: pending.id, outcome: pending.kind === 'question' ? 'answered' : pending.kind === 'elicitation' ? `mcp-${data.action}` : data.decision, ...(summary ? { summary } : {}) });
     pending.resolve(result);
     return json(response, 200, { ok: true });
   }
   if (operation === 'interrupt') {
     if (session?.run?.requestId !== data.requestId) return json(response, 404, { error: 'The run is no longer active.' });
-    session.run.cancelled = true;
-    if (!session.run.turnId) {
-      session.run.startupAbort.abort();
+    const run = session.run;
+    run.cancelled = true;
+    if (!run.turnId && !run.waitingGoal) {
+      run.startupAbort.abort();
       session.connection?.stop();
+    } else if (run.goalRequested || run.goal?.status === 'active') {
+      try {
+        await run.goalReady;
+        if (session.run === run && session.connection && session.threadId && (run.goal || run.waitingGoal)) await session.connection.request('thread/goal/set', { threadId: session.threadId, origin: 'user', status: 'paused' });
+      } catch {
+        session.connection?.stop();
+        run.finish('failed', 'Could not pause the active goal. The agent process was closed.');
+        return json(response, 502, { error: 'Could not pause the active goal.' });
+      }
     }
-    void interrupt(session, session.run);
+    void interrupt(session, run);
     return json(response, 202, { status: 'interrupting' });
   }
   if (operation === 'steer') {
@@ -729,6 +1164,11 @@ const server = createServer(async (request, response) => {
   let images;
   try { images = validateImages(data.images); }
   catch (error) { return json(response, 400, { error: error.message }); }
+  let skills = data.skills ?? [];
+  if (!Array.isArray(skills) || skills.length > 10 || skills.some(name => typeof name !== 'string' || !name || name.length > 100) || new Set(skills).size !== skills.length) return json(response, 400, { error: 'The selected skills are invalid.' });
+  if (data.goal !== undefined && typeof data.goal !== 'boolean') return json(response, 400, { error: 'Invalid goal selection.' });
+  if (data.goal && (typeof data.prompt !== 'string' || !data.prompt.trim())) return json(response, 400, { error: 'Enter an objective for the goal.' });
+  if (data.goal && (session?.metadata.mode ?? store.get(id)?.mode ?? data.mode ?? 'ask') !== 'code') return json(response, 400, { error: 'Goals require a coding workspace.' });
   if (typeof data.prompt !== 'string' || (!data.prompt.trim() && !images.length) || data.prompt.length > 8_000) {
     return json(response, 400, { error: 'Enter a message or attach an image.' });
   }
@@ -792,6 +1232,7 @@ const server = createServer(async (request, response) => {
       if (events.some(record => record.requestId === data.requestId)) throw new Error('This request was already submitted.');
       if (events.some(record => record.requestId === data.editOf && record.event?.type === 'steer')) throw new Error('This turn contains guidance and cannot be edited yet.');
       if (data.images === undefined) images = validateImages(latest.images);
+      if (data.skills === undefined) skills = latest.skills ?? [];
       if (!session.connection) await startSession(session, id);
       const history = await session.connection.request('thread/read', { threadId: session.threadId, includeTurns: true });
       const lastTurn = history.thread?.turns?.at(-1);
@@ -801,7 +1242,7 @@ const server = createServer(async (request, response) => {
       const fork = await session.connection.request('thread/fork', { threadId: session.threadId, beforeTurnId: lastTurn.id, excludeTurns: true });
       if (!fork.thread?.id || fork.thread.id === session.threadId) throw new Error('Codex could not fork this conversation.');
       // A prompt record becomes visible only after the atomic metadata update.
-      store.append(id, { requestId: data.requestId, editTransaction: data.requestId, prompt: data.prompt.trim(), ...(images.length ? { images } : {}), modelId, effort: effort ?? defaultEffort });
+      store.append(id, { requestId: data.requestId, editTransaction: data.requestId, prompt: data.prompt.trim(), ...(images.length ? { images } : {}), ...(skills.length ? { skills } : {}), modelId, effort: effort ?? defaultEffort });
       const title = events.filter(record => record.prompt !== undefined).length === 1 && session.metadata.title === latest.prompt.slice(0, 80)
         ? data.prompt.trim().slice(0, 80) : session.metadata.title;
       const metadata = { ...session.metadata, title, threadId: fork.thread.id, activeRunId: data.requestId, effort, updatedAt: new Date().toISOString(), edits: [...(session.metadata.edits ?? []), { previousRequestId: data.editOf, requestId: data.requestId }] };
@@ -816,9 +1257,9 @@ const server = createServer(async (request, response) => {
     session.metadata.effort = effort;
     session.metadata.updatedAt = new Date().toISOString();
     store.save(session.metadata);
-    store.append(id, { requestId: data.requestId, prompt: data.prompt.trim(), ...(images.length ? { images } : {}), modelId, effort: effort ?? defaultEffort });
+    store.append(id, { requestId: data.requestId, prompt: data.prompt.trim(), ...(images.length ? { images } : {}), ...(skills.length ? { skills } : {}), modelId, effort: effort ?? defaultEffort });
   }
-  streamTurn(response, id, session, data.prompt.trim(), images, data.requestId, effort ?? defaultEffort, choice, modelId);
+  streamTurn(response, id, session, data.prompt.trim(), images, skills, !!data.goal, data.requestId, effort ?? defaultEffort, choice, modelId);
 });
 
 setInterval(() => {
@@ -833,6 +1274,7 @@ server.listen(port, '127.0.0.1', () => console.log(`Agrippa agent API on http://
 async function shutdown() {
   server.close();
   for (const session of sessions.values()) session.connection?.stop();
+  mcpHub?.stop();
   await rm(root, { recursive: true, force: true });
   process.exit(0);
 }

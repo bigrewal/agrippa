@@ -57,7 +57,10 @@ export function createBedrockFixture() {
     const mcpTool = declarations.flatMap(tool => tool.tools
       ? tool.tools.map(child => ({ ...child, namespace: tool.name }))
       : [tool]).find(tool => tool.name === 'lookup' || tool.name === 'mcp__fixture__lookup');
-    if (!toolResult && mcpTool && prompt.includes('MCP fixture')) {
+    const mcpQuestion = declarations.flatMap(tool => tool.tools ? tool.tools.map(child => ({ ...child, namespace: tool.name })) : [tool]).find(tool => tool.name === 'ask_fixture' || tool.name === 'mcp__fixture__ask_fixture');
+    if (!toolResult && mcpQuestion && prompt.includes('MCP request fixture')) {
+      emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'mcp-question', name: mcpQuestion.name, namespace: mcpQuestion.namespace, arguments: '{}' } });
+    } else if (!toolResult && mcpTool && prompt.includes('MCP fixture')) {
       emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'mcp-fixture', name: mcpTool.name, namespace: mcpTool.namespace, arguments: '{}' } });
     } else if (!toolResult && jiraTool && prompt.includes('jira ticket fixture')) {
       emit({ type: 'response.output_item.done', item: { type: 'function_call', id, call_id: 'jira-fixture', name: jiraTool.name, namespace: jiraTool.namespace,

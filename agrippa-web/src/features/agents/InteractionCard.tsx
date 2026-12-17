@@ -1,21 +1,29 @@
 import { useState } from 'react';
-import type { AgentInteraction } from '../../api/agent';
+import type { AgentInteraction, InteractionResponse } from '../../api/agent';
 
-type Response = { decision: string } | { answers: Record<string, string> };
-
-export function InteractionCard({ interaction, responding, onRespond }: { interaction: AgentInteraction; responding: boolean; onRespond: (response: Response) => void }) {
+export function InteractionCard({ interaction, responding, onRespond }: { interaction: AgentInteraction; responding: boolean; onRespond: (response: InteractionResponse) => void }) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [custom, setCustom] = useState<Record<string, boolean>>({});
   const [minimized, setMinimized] = useState(false);
   const question = interaction.kind === 'question';
+  const elicitation = interaction.kind === 'elicitation' ? interaction.elicitation : undefined;
   const populated = Object.fromEntries(Object.entries(answers).filter(([, value]) => value.trim()));
   function choose(id: string, value: string, other = false) {
     setCustom(previous => ({ ...previous, [id]: other }));
     setAnswers(previous => ({ ...previous, [id]: value }));
   }
-  return <section className="interaction-card" aria-label={question ? 'Agent question' : 'Approval request'}>
-    <div className="interaction-heading"><span>{question ? 'Question' : 'Approval required'}</span><button aria-label={minimized ? 'Expand request' : 'Minimize request'} onClick={() => setMinimized(!minimized)}>{minimized ? '+' : '−'}</button></div>
-    {!minimized && (question ? <>
+  return <section className="interaction-card" aria-label={question ? 'Agent question' : elicitation ? 'MCP request' : 'Approval request'}>
+    <div className="interaction-heading"><span>{question ? 'Question' : elicitation ? `${elicitation.serverName} request` : 'Approval required'}</span><button aria-label={minimized ? 'Expand request' : 'Minimize request'} onClick={() => setMinimized(!minimized)}>{minimized ? '+' : '−'}</button></div>
+    {!minimized && (elicitation ? <>
+      <div className="approval-body"><p>{elicitation.message}</p>
+        {elicitation.mode === 'url' && elicitation.url && <a href={elicitation.url} target="_blank" rel="noopener noreferrer">Open request ↗</a>}
+        {elicitation.mode === 'form' && Object.entries(elicitation.schema?.properties ?? {}).map(([key, field]) => <label className="interaction-question" key={key}>{field.title || key}{elicitation.schema?.required?.includes(key) ? ' *' : ''}{field.description && <small>{field.description}</small>}
+          {field.type === 'boolean' || field.enum ? <select className="interaction-input" value={answers[key] ?? ''} onChange={event => choose(key, event.target.value)}><option value="">Choose…</option>{(field.type === 'boolean' ? ['true', 'false'] : field.enum ?? []).map(value => <option key={value} value={value}>{value}</option>)}</select>
+            : <input className="interaction-input" type={field.format === 'password' ? 'password' : field.type === 'number' || field.type === 'integer' ? 'number' : 'text'} value={answers[key] ?? ''} onChange={event => choose(key, event.target.value)} />}
+        </label>)}
+      </div>
+      <div className="interaction-actions"><button disabled={responding} onClick={() => onRespond({action:'cancel'})}>Cancel</button><button disabled={responding} onClick={() => onRespond({action:'decline'})}>Decline</button><button className="interaction-primary" disabled={responding || !!elicitation.schema?.required?.some(key => !answers[key]?.trim())} onClick={() => onRespond({action:'accept',content:populated})}>Continue</button></div>
+    </> : question ? <>
       {interaction.questions?.map(q => <fieldset key={q.id} className="interaction-question"><legend>{q.question}</legend>
         {q.options?.map((option, index) => <label key={option.label} className={`interaction-option ${answers[q.id] === option.label && !custom[q.id] ? 'selected' : ''}`}>
           <input type="radio" name={`question-${interaction.id}-${q.id}`} checked={answers[q.id] === option.label && !custom[q.id]} onChange={() => choose(q.id, option.label)} />

@@ -37,7 +37,7 @@ const imageBytes = Buffer.concat([
 await writeFile(join(repository, 'fixture.png'), imageBytes);
 git('add', '.'); git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Initial');
 const gateway = spawn(process.execPath, ['server/local.mjs'], { env: { ...process.env, AGRIPPA_REPO_DIR: repository,
-  AGRIPPA_DATA_DIR: join(root, 'data'), AGRIPPA_AGENT_PORT: '0', AGRIPPA_ENABLE_MULTI_AGENT: process.env.AGRIPPA_TEST_MULTIAGENT === '1' ? undefined : '0', AGRIPPA_MODEL_PROVIDER: provider, AGRIPPA_MODEL_PROVIDERS: provider, AGRIPPA_MODEL: model }, stdio: ['ignore', 'pipe', 'pipe'] });
+  AGRIPPA_DATA_DIR: join(root, 'data'), AGRIPPA_AGENT_PORT: '0', AGRIPPA_ENABLE_MULTI_AGENT: process.env.AGRIPPA_TEST_MULTIAGENT === '1' || process.env.AGRIPPA_TEST_CHILD_TOOL === '1' ? undefined : '0', AGRIPPA_MODEL_PROVIDER: provider, AGRIPPA_MODEL_PROVIDERS: provider, AGRIPPA_MODEL: model }, stdio: ['ignore', 'pipe', 'pipe'] });
 let logs = '';
 gateway.stderr.on('data', chunk => { logs += chunk; });
 try {
@@ -45,9 +45,9 @@ try {
   const origin = startup.toString().match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
   assert(origin, startup.toString());
   const id = randomUUID();
-  async function turn(prompt, followup = false, images = []) {
+  async function turn(prompt, followup = false, images = [], goal = false) {
     const response = await fetch(`${origin}/api/agent/sessions/${id}/turns`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requestId: randomUUID(), prompt, images, followup, modelId, mode: 'code', repositoryPath: repository }), signal: AbortSignal.timeout(150000) });
+      body: JSON.stringify({ requestId: randomUUID(), prompt, images, goal, followup, modelId, mode: 'code', repositoryPath: repository }), signal: AbortSignal.timeout(150000) });
     assert.equal(response.status, 200, await response.clone().text());
     const events = (await response.text()).trim().split('\n').map(JSON.parse);
     assert.equal(events.at(-1).status, 'completed', JSON.stringify(events));
@@ -73,6 +73,16 @@ try {
     const agents = await turn('Use spawn_agent to ask a subagent to calculate 19 plus 23. Wait for its response and report it.', started);
     assert(agents.some(event => event.type === 'tool' && event.tool === 'Agent'), JSON.stringify(agents));
     assert(agents.some(event => event.type === 'message' && /\b42\b/.test(event.text)), JSON.stringify(agents));
+  }
+  if (process.env.AGRIPPA_TEST_GOAL === '1') {
+    const result = await turn('This is a simple goal: report the word READY, then mark the goal complete with the goal tool.', started, [], true);
+    assert(result.some(event => event.type === 'goal' && event.goal?.status === 'active'), JSON.stringify(result));
+    assert(result.some(event => event.type === 'goal' && event.goal?.status === 'complete'), JSON.stringify(result));
+  }
+  if (process.env.AGRIPPA_TEST_CHILD_TOOL === '1') {
+    const agents = await turn('Use spawn_agent to delegate this task to a child: call the draft_jira_ticket tool to create a draft with summary "Investigate fixture", project key ENG, issue type Task, and a short description with acceptance criteria. Wait for the child and report its result. Do not call the ticket tool yourself.', started);
+    assert(agents.some(event => event.type === 'tool' && event.tool === 'Agent'), JSON.stringify(agents));
+    assert(agents.some(event => event.type === 'jira_draft' && event.draft.summary === 'Investigate fixture'), JSON.stringify(agents));
   }
   console.log(`Passed live extension section: ${process.env.AGRIPPA_TEST_SECTION || 'all'}${process.env.AGRIPPA_TEST_MULTIAGENT === '1' ? ', plus subagent activity' : ''}.`);
 } catch (error) { console.error(logs.slice(-12000)); throw error; }

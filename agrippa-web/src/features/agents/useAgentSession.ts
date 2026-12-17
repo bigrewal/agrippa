@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { deleteAgentSession, getAgentSession, getAgentStatus, interruptTurn, listAgentSessions, renameAgentSession, respondToInteraction, saveChatSettings, steerTurn, streamTurn, validateRepository, type AgentInteraction, type AgentStatus, type ImageAttachment, type SavedChat, type SavedChatSummary } from '../../api/agent';
+import { deleteAgentSession, getAgentSession, getAgentStatus, interruptTurn, listAgentSessions, renameAgentSession, respondToInteraction, saveChatSettings, steerTurn, streamTurn, validateRepository, type AgentInteraction, type AgentStatus, type ImageAttachment, type InteractionResponse, type SavedChat, type SavedChatSummary } from '../../api/agent';
 import { finishActivity, updateActivity, type Message } from './timeline';
 
 export function useAgentSession() {
@@ -36,12 +36,13 @@ export function useAgentSession() {
     const requests = new Map<string, AgentInteraction & { runId: string }>();
     let lastDone: { status: 'completed' | 'interrupted' | 'failed'; message?: string } | undefined;
     for (const record of chat.events) {
-      if (record.prompt !== undefined) { restored.push({ id: record.requestId, runId: record.requestId, role: 'user', text: record.prompt, images: record.images }); lastDone = undefined; }
+      if (record.prompt !== undefined) { restored.push({ id: record.requestId, runId: record.requestId, role: 'user', text: record.prompt, images: record.images, skills: record.skills }); lastDone = undefined; }
       const event = record.event;
       if (!event) continue;
       if (event.type === 'interaction') requests.set(event.interaction.id, { ...event.interaction, runId: record.requestId });
       else if (event.type === 'interaction_resolved') { requests.delete(event.interactionId); restored.push({ id: `interaction:${event.interactionId}`, runId: record.requestId, role: 'interaction', text: interactionText(event) }); }
       else if (event.type === 'tool' || event.type === 'tool_output' || event.type === 'thinking_delta' || event.type === 'thinking_done') restored = updateActivity(restored, record.requestId, event);
+      else if (event.type === 'goal') restored = updateActivity(restored, record.requestId, { type: 'tool', itemId: `goal:${record.requestId}`, tool: 'Goal', detail: event.goal ? `${event.goal.status} · ${event.goal.objective}` : 'Cleared', status: event.goal?.status === 'active' ? 'running' : 'completed' });
       else if (event.type === 'done') { restored = finishActivity(restored, record.requestId, event.status); for (const [key, pending] of requests) if (pending.runId === record.requestId) requests.delete(key); lastDone = event; }
       else if (event.type === 'steer') restored.push({ id: event.itemId, runId: record.requestId, role: 'user', text: event.text });
       else if (event.type === 'delta' || event.type === 'message') {
@@ -136,7 +137,7 @@ export function useAgentSession() {
     finally { validation.current = false; setValidating(false); }
   }
 
-  async function send(prompt: string, editOf?: string, onAccepted?: () => void, images?: ImageAttachment[]) {
+  async function send(prompt: string, editOf?: string, onAccepted?: () => void, images?: ImageAttachment[], skills?: string[], goal?: boolean) {
     if (!model || (!prompt && !images?.length) || activeRun.current) return;
     const id = sessionId.current ??= crypto.randomUUID();
     setSelectedId(id);
@@ -149,7 +150,7 @@ export function useAgentSession() {
     setRunning(true);
     setActivity('Starting Codex…');
     setError('');
-    if (!editOf) setMessages(previous => [...previous, { id: requestId, runId: requestId, role: 'user', text: prompt, images }]);
+    if (!editOf) setMessages(previous => [...previous, { id: requestId, runId: requestId, role: 'user', text: prompt, images, skills }]);
     try {
       await pendingSettings.current;
       const status = await streamTurn(id, requestId, prompt, followup.current, model.id, effort || null, mode, repositoryPath, event => {
@@ -166,6 +167,8 @@ export function useAgentSession() {
           setMessages(previous => previous.some(item => item.id === `interaction:${event.interactionId}`) ? previous : [...previous, { id: `interaction:${event.interactionId}`, runId: requestId, role: 'interaction', text: interactionText(event) }]);
         } else if (event.type === 'jira_draft') {
           setActivity('Ticket draft ready for review.');
+        } else if (event.type === 'goal') {
+          setMessages(previous => updateActivity(previous, requestId, { type: 'tool', itemId: `goal:${requestId}`, tool: 'Goal', detail: event.goal ? `${event.goal.status} · ${event.goal.objective}` : 'Cleared', status: event.goal?.status === 'active' ? 'running' : 'completed' }));
         } else if (event.type === 'tool' || event.type === 'tool_output' || event.type === 'thinking_delta' || event.type === 'thinking_done') {
           setMessages(previous => updateActivity(previous, requestId, event));
         } else if (event.type === 'steer') {
@@ -181,9 +184,9 @@ export function useAgentSession() {
         }
       }, editOf, () => {
         resolveAccepted(true);
-        if (editOf) setMessages(previous => [...previous.filter(message => message.runId !== editOf && message.id !== editOf), { id: requestId, runId: requestId, role: 'user', text: prompt, images: previous.find(message => message.id === editOf)?.images }]);
+        if (editOf) setMessages(previous => [...previous.filter(message => message.runId !== editOf && message.id !== editOf), { id: requestId, runId: requestId, role: 'user', text: prompt, images: previous.find(message => message.id === editOf)?.images, skills: previous.find(message => message.id === editOf)?.skills }]);
         onAccepted?.();
-      }, images);
+      }, images, skills, goal);
       if (status !== 'failed') followup.current = true;
     } catch (cause) {
       setActivity('');
@@ -214,7 +217,7 @@ export function useAgentSession() {
     } finally { setSteering(false); }
   }
 
-  async function respond(interactionId: string, answer: { decision: string } | { answers: Record<string, string> }) {
+  async function respond(interactionId: string, answer: InteractionResponse) {
     const run = activeRun.current;
     if (!run || responding) return;
     setResponding(true);
@@ -270,5 +273,5 @@ export function useAgentSession() {
 
 function interactionText(event: Extract<import('../../api/agent').AgentEvent, { type: 'interaction_resolved' }>): string {
   if (event.summary?.length) return event.summary.map(item => `${item.question} ${item.answer}`).join('\n');
-  return ({ accept: 'Approved', decline: 'Declined', cancel: 'Cancelled', expired: 'Request expired', answered: 'Question skipped' } as Record<string, string>)[event.outcome] ?? 'Request resolved';
+  return ({ accept: 'Approved', decline: 'Declined', cancel: 'Cancelled', 'mcp-accept': 'Response sent', 'mcp-decline': 'Request declined', 'mcp-cancel': 'Request cancelled', expired: 'Request expired', answered: 'Question skipped' } as Record<string, string>)[event.outcome] ?? 'Request resolved';
 }

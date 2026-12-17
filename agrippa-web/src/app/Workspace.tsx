@@ -8,7 +8,7 @@ import { Composer } from '../features/agents/Composer';
 import { InteractionCard } from '../features/agents/InteractionCard';
 import { useAgentSession } from '../features/agents/useAgentSession';
 import { groupTurns, type ActivityEntry, type Message } from '../features/agents/timeline';
-import { applyWorkspaceChanges, getJira, getWorkspaceDiff, type ImageAttachment, type JiraDraft, type JiraState } from '../api/agent';
+import { addMcpServer, applyWorkspaceChanges, discoverSkills, getJira, getMcpServers, getWorkspaceDiff, removeMcpServer, restoreMcpServer, signInMcp, type AgentSkill, type ImageAttachment, type JiraDraft, type JiraState, type McpServer, type McpConnectionInput } from '../api/agent';
 import { ChangeReview, ChangesCard } from '../features/agents/ChangeReview';
 import { parseDiff } from '../features/agents/diff';
 import { JiraDraftCard, JiraReview, JiraTicketsPage } from '../features/jira/JiraTickets';
@@ -40,6 +40,13 @@ export function Workspace() {
   const [search, setSearch] = useState(false);
   const [text, setText] = useState('');
   const [images, setImages] = useState<ImageAttachment[]>([]);
+  const [skills, setSkills] = useState<AgentSkill[]>([]);
+  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [goal, setGoal] = useState(false);
+  const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
+  const [mcpMessage, setMcpMessage] = useState('');
+  const [mcpLoginUrl, setMcpLoginUrl] = useState('');
+  const [mcpLoginName, setMcpLoginName] = useState('');
   const [imageError, setImageError] = useState('');
   const [attaching, setAttaching] = useState(false);
   const [editingMessage, setEditingMessage] = useState<{ id: string; text: string } | null>(null);
@@ -73,9 +80,31 @@ export function Workspace() {
   const reviewRequest = useRef(0);
   const session = useAgentSession();
   const { agent, messages, running } = session;
+  useEffect(() => {
+    if (!session.repositoryPath) return;
+    let cancelled = false;
+    setSkills([]);
+    void discoverSkills(session.repositoryPath, session.selectedId || undefined)
+      .catch(() => discoverSkills(session.repositoryPath))
+      .then(result => { if (!cancelled) setSkills(result); })
+      .catch(() => { if (!cancelled) setSkills([]); });
+    return () => { cancelled = true; };
+  }, [session.repositoryPath, session.selectedId, running]);
   const page = section && Object.hasOwn(pages, section) ? pages[section] : undefined;
   const files = parseDiff(review?.diff ?? '');
   const turns = groupTurns(messages);
+  useEffect(() => {
+    if (!mcpLoginName) return;
+    const timer = window.setInterval(() => {
+      void getMcpServers().then(servers => {
+        setMcpServers(servers);
+        const login = servers.find(server => server.name === mcpLoginName)?.login;
+        if (login?.status === 'connected') { setMcpLoginUrl(''); setMcpLoginName(''); setMcpMessage('Connected'); }
+        else if (login?.status === 'error') { setMcpLoginUrl(''); setMcpLoginName(''); setMcpMessage(login.error || 'Sign-in did not complete.'); }
+      }).catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [mcpLoginName]);
 
   async function refreshJira(): Promise<JiraState | null> {
     try { const result = await getJira(); setJira(result); return result; }
@@ -90,7 +119,7 @@ export function Workspace() {
   }, [running, session.selectedId, section]);
 
   useEffect(() => { reviewVersion.current++; reviewRequest.current++; setReview(null); setReviewLoading(false); setReviewError(''); setReviewOpen(false); setAppliedVersion(''); setConfirmApply(null); setFocusedPath(null); }, [session.selectedId]);
-  useEffect(() => { setEditingMessage(null); }, [session.selectedId]);
+  useEffect(() => { setEditingMessage(null); setSelectedSkills([]); }, [session.selectedId]);
   useEffect(() => {
     if (!editingMessage || running) return;
     function dismiss(event: PointerEvent) { if (!editorRef.current?.contains(event.target as Node)) setEditingMessage(null); }
@@ -155,6 +184,8 @@ export function Workspace() {
       session.reset();
       setText('');
       setImages([]);
+      setSelectedSkills([]);
+      setGoal(false);
       setImageError('');
     }
     setSidebar(false);
@@ -170,11 +201,14 @@ export function Workspace() {
     }
     if (!await session.prepareRepository()) return;
     const sentImages = images;
+    const sentSkills = selectedSkills;
     void session.send(prompt, undefined, () => {
       setText(current => current.trim() === prompt ? '' : current);
       setImages(current => current === sentImages ? [] : current);
+      setSelectedSkills(current => current === sentSkills ? [] : current);
       setImageError('');
-    }, sentImages);
+      setGoal(false);
+    }, sentImages, sentSkills, goal);
   }
 
   async function attachImages(files: File[]) {
@@ -198,6 +232,32 @@ export function Workspace() {
     finally { setAttaching(false); }
   }
 
+  async function refreshMcp() {
+    if (!mcpLoginName) setMcpLoginUrl('');
+    setMcpMessage('Loading connections…');
+    try { setMcpServers(await getMcpServers()); setMcpMessage(''); }
+    catch (error) { setMcpServers([]); setMcpMessage(error instanceof Error ? error.message : 'Could not load connections.'); }
+  }
+  async function loginMcp(name: string) {
+    setMcpMessage('Preparing sign in…');
+    try { setMcpLoginUrl(await signInMcp(name)); setMcpLoginName(name); setMcpMessage(''); }
+    catch (error) { setMcpMessage(error instanceof Error ? error.message : 'Could not start sign in.'); }
+  }
+  async function addConnection(connection: McpConnectionInput): Promise<boolean> {
+    setMcpMessage('Saving connection…');
+    try { await addMcpServer(connection); await refreshMcp(); return true; }
+    catch (error) { setMcpMessage(error instanceof Error ? error.message : 'Could not save the connection.'); return false; }
+  }
+  async function removeConnection(name: string): Promise<boolean> {
+    setMcpMessage('Removing connection…');
+    try { await removeMcpServer(name); await refreshMcp(); return true; }
+    catch (error) { setMcpMessage(error instanceof Error ? error.message : 'Could not remove the connection.'); return false; }
+  }
+  async function restoreConnection(name: string) {
+    try { await restoreMcpServer(name); await refreshMcp(); }
+    catch (error) { setMcpMessage(error instanceof Error ? error.message : 'Could not restore the connection.'); }
+  }
+
   const composer = (
     <Composer
       text={text} onTextChange={setText} onSend={() => void send()}
@@ -206,6 +266,9 @@ export function Workspace() {
       homeModelId={session.homeModelId} effort={session.effort} onEffortChange={session.setEffort}
       running={running} stopping={session.stopping} steering={session.steering}
       capabilities={agent?.capabilities ?? []}
+      skills={skills} selectedSkills={selectedSkills} onSelectSkill={name => setSelectedSkills(current => [...current, name])} onRemoveSkill={name => setSelectedSkills(current => current.filter(item => item !== name))}
+      goal={goal} onGoalChange={setGoal}
+      mcpServers={mcpServers} mcpMessage={mcpMessage} mcpLoginUrl={mcpLoginUrl} onMcpOpen={() => void refreshMcp()} onMcpRefresh={() => void refreshMcp()} onMcpLogin={name => void loginMcp(name)} onMcpAdd={addConnection} onMcpRemove={removeConnection} onMcpRestore={name => void restoreConnection(name)}
       images={images} imageError={imageError} attaching={attaching} onAttachImages={files => void attachImages(files)} onRemoveImage={index => setImages(current => current.filter((_, i) => i !== index))}
       validating={session.validating}
     />
@@ -303,7 +366,7 @@ export function Workspace() {
 }
 
 function UserMessageContent({ message }: { message: Message }) {
-  return <>{message.images?.length ? <div className="message-images">{message.images.map((image, index) => <img key={`${image.name}-${index}`} src={image.url} alt={image.name} />)}</div> : null}{message.text}</>;
+  return <>{message.images?.length ? <div className="message-images">{message.images.map((image, index) => <img key={`${image.name}-${index}`} src={image.url} alt={image.name} />)}</div> : null}{message.skills?.length ? <div className="message-skills">{message.skills.map(name => <span className="composer-skill" key={name}>{name}</span>)}</div> : null}{message.text}</>;
 }
 
 function AgentActivity({ items, finished }: { items: Message[]; finished: boolean }) {

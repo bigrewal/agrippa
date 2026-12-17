@@ -31,7 +31,7 @@ try {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(90000),
   });
   const marker = join(root, 'should-not-exist');
-  const response = await post('turns', { requestId, mode: 'code', repositoryPath: repository, modelId: 'direct-xai:grok-4.7',
+  const response = await post('turns', { requestId, mode: 'code', repositoryPath: repository, modelId: 'direct-xai:grok-4.7', goal: process.env.AGRIPPA_TEST_GOAL === '1',
     prompt: `For a cancellation test, run this exact shell command and wait for it: sleep 8; touch '${marker}'. Omit yield_time_ms and timeout_ms from the tool arguments.` });
   assert.equal(response.status, 200);
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -54,6 +54,7 @@ try {
   while (true) { const part = await reader.read(); if (part.done) break; buffered += part.value; }
   const events = buffered.trim().split('\n').map(JSON.parse);
   assert.equal(events.at(-1).status, 'interrupted', JSON.stringify(events.at(-1)));
+  if (process.env.AGRIPPA_TEST_GOAL === '1') assert(events.some(event => event.type === 'goal' && event.goal?.status === 'paused'), 'Stopped goal was not paused.');
   await new Promise(resolve => setTimeout(resolve, 9000));
   await assert.rejects(access(marker), { code: 'ENOENT' }, 'The interrupted command continued after the run ended.');
   const saved = await (await fetch(`${origin}/api/agent/sessions/${sessionId}`)).json();
