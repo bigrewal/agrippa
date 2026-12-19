@@ -10,11 +10,15 @@ for await (const line of createInterface({input:process.stdin})) {
   else if (message.method === 'model/list') emit({id:message.id,result:{data:[{model:'grok-4.7',displayName:'Grok',supportedReasoningEfforts:[],defaultReasoningEffort:null}],nextCursor:null}});
   else if (message.method === 'thread/start') {
     if (!message.params.dynamicTools?.some(tool => tool.name === 'draft_jira_ticket')) throw new Error('Missing Jira draft tool');
+    for (const name of ['jira_search', 'jira_get_issue']) if (!message.params.dynamicTools?.some(tool => tool.name === name)) throw new Error(`Missing ${name} tool`);
     emit({id:message.id,result:{thread:{id:'jira-thread'},modelProvider:'direct-xai',model:'grok-4.7'}});
   } else if (message.method === 'turn/start') {
     turn = 'jira-turn';
     emit({id:message.id,result:{turn:{id:turn}}});
     emit({method:'turn/started',params:{threadId:'jira-thread',turn:{id:turn}}});
+    emit({id:'jira-read',method:'item/tool/call',params:{threadId:'jira-thread',turnId:turn,tool:'jira_get_issue',arguments:{key:'ENG-123'}}});
+  } else if (message.id === 'jira-read') {
+    if (!message.result?.success || !JSON.stringify(message.result).includes('Existing issue')) throw new Error('Jira read tool failed');
     emit({id:'jira-call',method:'item/tool/call',params:{threadId:'jira-thread',turnId:turn,tool:'draft_jira_ticket',arguments:{projectKey:'ENG',issueType:'Task',summary:'Investigate repository',description:'Review the code.\n\nAcceptance criteria: document the result.'}}});
   } else if (message.id === 'jira-call') {
     if (!message.result?.success) throw new Error('Draft tool failed');

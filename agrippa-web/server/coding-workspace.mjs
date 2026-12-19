@@ -22,6 +22,18 @@ export async function repositoryRoot(path) {
   catch { throw new Error('The selected path is not an accessible Git repository.'); }
 }
 
+export async function repositoryBranches(path) {
+  const root = await repositoryRoot(path);
+  const output = await git(root, ['for-each-ref', '--format=%(refname:short)%00%(objectname)', 'refs/heads/']);
+  const branches = output.split('\n').filter(Boolean).map(line => {
+    const [name, revision] = line.split('\0');
+    return { name, revision };
+  }).filter(branch => branch.name && /^[0-9a-f]{40,64}$/i.test(branch.revision));
+  let current = null;
+  try { current = (await git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).trim(); } catch { /* Detached HEAD. */ }
+  return { path: root, current, branches };
+}
+
 function inside(root, path) {
   const rel = relative(root, path);
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -41,15 +53,15 @@ async function ensureParents(root, path) {
   }
 }
 
-export async function createCodingWorkspace(source, target, chatDir, revision, scratch = '.agrippa-tmp', signal) {
+export async function createCodingWorkspace(source, target, chatDir, revision, scratch = '.agrippa-tmp', signal, includeWorktree = true) {
   const patchPath = join(chatDir, 'initial.patch');
   try {
     const runGit = (cwd, args) => git(cwd, args, { signal });
     signal?.throwIfAborted();
     const sourceRoot = await realpath(source);
     if (inside(sourceRoot, join(await realpath(chatDir), 'workspace'))) throw new Error('The workspace storage directory must be outside the selected repository.');
-    const patch = await runGit(source, ['diff', '--binary', '--no-ext-diff', revision, '--']);
-    const untracked = (await runGit(source, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
+    const patch = includeWorktree ? await runGit(source, ['diff', '--binary', '--no-ext-diff', revision, '--']) : '';
+    const untracked = includeWorktree ? (await runGit(source, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean) : [];
     const submodules = await runGit(source, ['ls-files', '--stage']);
     if (submodules.split('\n').some(line => line.startsWith('160000 '))) throw new Error('Repositories containing submodules are not supported in coding workspaces yet.');
     await runGit(source, ['clone', '--no-local', '--no-hardlinks', '--no-checkout', '--', source, target]);

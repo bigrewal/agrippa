@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applyWorkspaceDiff, createCodingWorkspace, diffVersion, repositoryRoot, workspaceDiff } from '../coding-workspace.mjs';
+import { applyWorkspaceDiff, createCodingWorkspace, diffVersion, repositoryBranches, repositoryRoot, workspaceDiff } from '../coding-workspace.mjs';
 
 const root = await mkdtemp(join(tmpdir(), 'agrippa-workspace-test-'));
 const source = join(root, 'source');
@@ -53,6 +53,14 @@ try {
   const nextDiff = await workspaceDiff(target, nextBaseline);
   await applyWorkspaceDiff(source, target, nextBaseline, diffVersion(nextDiff));
   assert.equal(await readFile(join(source, 'new.txt'), 'utf8'), 'second agent change\n');
+  git(source, 'branch', 'feature/example', revision);
+  const catalog = await repositoryBranches(source);
+  assert(catalog.branches.some(branch => branch.name === 'feature/example' && branch.revision === revision));
+  const branchTarget = join(root, 'branch-workspace');
+  const branchBaseline = await createCodingWorkspace(source, branchTarget, root, revision, '.scratch', undefined, false);
+  assert.equal(await readFile(join(branchTarget, 'tracked.txt'), 'utf8'), 'original\n');
+  await assert.rejects(readFile(join(branchTarget, 'draft.txt')), { code: 'ENOENT' });
+  assert.equal(await workspaceDiff(branchTarget, branchBaseline), '');
   const bin = join(root, 'fake-bin'), ready = join(root, 'git-ready'), exited = join(root, 'git-exited');
   await mkdir(bin);
   await writeFile(join(bin, 'git'), `#!/bin/sh\ntrap 'sleep 0.2; touch "${exited}"; exit 0' TERM\ntouch "${ready}"\nwhile :; do sleep 0.05; done\n`);

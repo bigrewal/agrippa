@@ -56,6 +56,38 @@ try {
   while (true) { const chunk=await elicitReader.read(); if (chunk.done) break; elicitText+=chunk.value; }
   assert(elicitText.includes('MCP response received.'));
   assert(!elicitText.includes('private-value'));
+  const childId = randomUUID();
+  const childResponse = await post('turns',{requestId:childId,prompt:'child question',followup:true,modelId:'direct-xai:grok-4.7'});
+  const childReader = childResponse.body.pipeThrough(new TextDecoderStream()).getReader();
+  let childText = '';
+  while (!childText.includes('"type":"interaction"')) { const part = await childReader.read(); assert(!part.done); childText += part.value; }
+  const child = childText.trim().split('\n').map(JSON.parse).find(event => event.type === 'interaction').interaction;
+  assert.equal(child.questions[0].question,'Child question?');
+  assert.equal(child.source,'Subagent');
+  assert.equal((await post('respond',{requestId:childId,interactionId:child.id,answers:{choice:'Yes'}})).status,200);
+  while (!(await childReader.read()).done) {}
+  for (const [prompt, expected, invalid, valid] of [
+    ['mcp choices', 'elicitation', {action:'accept',content:{style:'a',features:['unknown']}}, {action:'accept',content:{style:'a',features:['x','y']}}],
+    ['mcp json', 'elicitation', {action:'accept',content:{nested:{value:1}}}, {action:'accept',content:{nested:{value:3}}}],
+    ['permissions', 'permissions', {decision:'acceptForSession'}, {decision:'accept'}],
+  ]) {
+    const id = randomUUID();
+    const stream = await post('turns',{requestId:id,prompt,followup:true,modelId:'direct-xai:grok-4.7'});
+    const input = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+    let output = '';
+    while (!output.includes('"type":"interaction"')) { const part = await input.read(); assert(!part.done); output += part.value; }
+    const request = output.trim().split('\n').map(JSON.parse).find(event => event.type === 'interaction').interaction;
+    assert.equal(request.kind, expected);
+    if (prompt === 'mcp choices') assert.deepEqual(request.elicitation.schema.properties.style.choices[0], {value:'a',label:'Minimal'});
+    assert.equal((await post('respond',{requestId:id,interactionId:request.id,...invalid})).status,400);
+    assert.equal((await post('respond',{requestId:id,interactionId:request.id,...valid})).status,200);
+    while (true) { const part = await input.read(); if (part.done) break; output += part.value; }
+    if (expected === 'elicitation') assert(output.includes('MCP response received.'));
+    if (expected === 'permissions') {
+      const message = output.trim().split('\n').map(JSON.parse).find(event => event.type === 'message');
+      assert.deepEqual(JSON.parse(message.text), {permissions:{network:{enabled:true},fileSystem:null},scope:'turn'});
+    }
+  }
   const approvalId = randomUUID();
   const approvalResponse = await post('turns',{requestId:approvalId,prompt:'approval',followup:true,modelId:'direct-xai:grok-4.7'});
   const approvalReader = approvalResponse.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -66,6 +98,18 @@ try {
   assert.equal((await post('respond',{requestId:approvalId,interactionId:approval.id,decision:'acceptForSession'})).status,400);
   assert.equal((await post('respond',{requestId:approvalId,interactionId:approval.id,decision:'decline'})).status,200);
   while (!(await approvalReader.read()).done) {}
+  const extendedId = randomUUID();
+  const extendedResponse = await post('turns',{requestId:extendedId,prompt:'extended approval',followup:true,modelId:'direct-xai:grok-4.7'});
+  const extendedReader = extendedResponse.body.pipeThrough(new TextDecoderStream()).getReader(); let extendedText = '';
+  while (!extendedText.includes('"type":"interaction"')) { const part = await extendedReader.read(); assert(!part.done); extendedText += part.value; }
+  const extended = extendedText.trim().split('\n').map(JSON.parse).find(event => event.type === 'interaction').interaction;
+  assert(extended.decisions.includes('acceptForSession'));
+  assert.equal(extended.decisionDetails[0].id,'option-1');
+  assert.equal((await post('respond',{requestId:extendedId,interactionId:extended.id,decision:'option-2'})).status,400);
+  assert.equal((await post('respond',{requestId:extendedId,interactionId:extended.id,decision:'option-1'})).status,200);
+  while (true) { const part = await extendedReader.read(); if (part.done) break; extendedText += part.value; }
+  const returned = JSON.parse(extendedText.trim().split('\n').map(JSON.parse).find(event => event.type === 'message').text);
+  assert.deepEqual(returned.decision,{acceptWithExecpolicyAmendment:{execpolicyAmendment:{command:['printf']}}});
   const stoppedId = randomUUID();
   const stoppedResponse = await post('turns',{requestId:stoppedId,prompt:'question again',followup:true,modelId:'direct-xai:grok-4.7'});
   const stoppedReader = stoppedResponse.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -76,14 +120,27 @@ try {
   while (true) { const chunk=await stoppedReader.read(); if (chunk.done) break; stoppedText += chunk.value; }
   assert(stoppedText.includes('"outcome":"expired"'));
   assert.equal((await post('respond',{requestId:stoppedId,interactionId:stoppedQuestion.id,answers:{style:'Minimal'}})).status,409);
+  const heartbeatId = randomUUID();
+  const heartbeatResponse = await post('turns',{requestId:heartbeatId,prompt:'question heartbeat',followup:true,modelId:'direct-xai:grok-4.7'});
+  const heartbeatReader = heartbeatResponse.body.pipeThrough(new TextDecoderStream()).getReader();
+  let heartbeatText = '';
+  while (!heartbeatText.includes('"type":"heartbeat"')) { const part = await heartbeatReader.read(); assert(!part.done); heartbeatText += part.value; }
+  assert.equal((await post('interrupt',{requestId:heartbeatId})).status,202);
+  while (!(await heartbeatReader.read()).done) {}
+  const heartbeatSaved = await (await fetch(`${origin}/api/agent/sessions/${session}`)).json();
+  assert(!heartbeatSaved.events.some(record => record.event?.type === 'heartbeat'));
   const activityId = randomUUID();
   const activityResponse = await post('turns',{requestId:activityId,prompt:'native activity',followup:true,modelId:'direct-xai:grok-4.7'});
   const events = (await activityResponse.text()).trim().split('\n').map(JSON.parse);
-  for (const tool of ['MCP', 'Agent', 'Search web', 'Plan']) {
+  for (const tool of ['MCP', 'Agent', 'Search web', 'Plan', 'Hook', 'Wait', 'Generate image']) {
     assert(events.some(event => event.type === 'tool' && event.tool === tool && event.status === 'running'));
     assert(events.some(event => event.type === 'tool' && event.tool === tool && event.status === 'completed'));
   }
   assert(events.some(event => event.type === 'tool_output' && event.text.includes('Loading fixture')));
+  assert(events.some(event => event.type === 'tool_output' && event.text.includes('Input sent to terminal')));
+  assert(!JSON.stringify(events).includes('terminal-secret'));
+  assert(!JSON.stringify(events).includes('private-encoded-image'));
+  assert(events.some(event => event.type === 'tool' && event.tool === 'Model' && event.detail.includes('second')));
   assert(events.some(event => event.type === 'tool' && event.tool === 'Plan' && event.output?.includes('✓ Inspect')));
   assert(events.some(event => event.type === 'tool' && event.tool === 'Usage' && event.detail === '123 input · 45 output tokens'));
   assert(events.some(event => event.type === 'tool' && event.itemId === 'agent:child-thread' && event.status === 'completed'));
@@ -93,6 +150,22 @@ try {
   assert(goalEvents.some(event => event.type === 'message' && event.text === 'Continued the goal.'));
   assert(goalEvents.some(event => event.type === 'goal' && event.goal?.status === 'complete'));
   assert.equal(goalEvents.at(-1).status,'completed');
+  const pauseId = randomUUID();
+  const pauseResponse = await post('turns',{requestId:pauseId,prompt:'question for a goal',goal:true,followup:true,modelId:'direct-xai:grok-4.7'});
+  const pauseReader = pauseResponse.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pauseText = '';
+  while (!pauseText.includes('"type":"interaction"') || !pauseText.includes('"type":"goal"')) { const chunk = await pauseReader.read(); assert(!chunk.done); pauseText += chunk.value; }
+  assert.equal((await post('interrupt',{requestId:pauseId})).status,202);
+  while (!(await pauseReader.read()).done) {}
+  const paused = await (await fetch(`${origin}/api/agent/sessions/${session}`)).json();
+  assert.equal(paused.goal.status,'paused');
+  assert.equal(paused.goal.objective,'question for a goal');
+  const resume = await post('turns',{requestId:randomUUID(),prompt:'Continue working toward the existing goal.',resumeGoal:true,followup:true,modelId:'direct-xai:grok-4.7'});
+  const resumed = (await resume.text()).trim().split('\n').map(JSON.parse);
+  assert(resumed.some(event => event.type === 'goal' && event.goal?.status === 'active' && event.goal.objective === 'question for a goal'));
+  assert.equal(resumed.at(-1).status,'completed');
+  assert.equal((await post('goal',{action:'clear'})).status,200);
+  assert.equal((await (await fetch(`${origin}/api/agent/sessions/${session}`)).json()).goal,null);
   const raceId = randomUUID(), steerId = randomUUID();
   const raceResponse = await post('turns',{requestId:raceId,prompt:'steer race',followup:true,modelId:'direct-xai:grok-4.7'});
   const raceReader = raceResponse.body.pipeThrough(new TextDecoderStream()).getReader();

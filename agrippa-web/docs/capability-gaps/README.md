@@ -4,11 +4,11 @@ This comparison uses the local ISE-agrippa checkout at commit `38cdbb0` and the 
 
 | Capability | agrippa-web | Gap |
 | --- | --- | --- |
-| [Jira Cloud](./jira/README.md) | Partial | Draft, edit and create are present. Search, issue lookup, import and lifecycle updates are missing. |
+| [Jira Cloud](./jira/README.md) | Partial | Draft, edit, create, search and issue lookup are present using a gateway account. Import and lifecycle updates are missing. |
 | [Atlassian OAuth](./atlassian-oauth/README.md) | Missing | Per-user Jira and Confluence consent, token storage and connection state. |
 | [Confluence](./confluence/README.md) | Missing | User-scoped page search, excerpts and citations. |
 | [CodeSense](./codesense/README.md) | Missing | Repository discovery and deep code questions via the CodeSense service. |
-| [GitHub](./github/README.md) | Partial | Local Git workspaces and patch review are present. Remote repo selection, push and PR publication are missing. |
+| [GitHub](./github/README.md) | Partial | Local workspaces, PAT-backed remote selection and reviewed draft PR publication are present. Indexed discovery, multi-repo and greenfield workflows are missing. |
 | [OpenSearch code index](./code-index/README.md) | Missing | Cross-repo semantic and symbol search, ingestion and an indexed repo picker. |
 | [Ticket lifecycle](./ticket-workflow/README.md) | Partial | The local draft lifecycle exists. Durable proposals, scoping jobs, linked issue/PR progress and amendments are missing. |
 | [Agent workflows](./agent-workflows/README.md) | Partial | Codex Ask and Code exist. ISE's task personas, multi-repo tools and Aider runtime are missing. |

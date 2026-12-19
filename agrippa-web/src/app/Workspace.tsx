@@ -8,7 +8,7 @@ import { Composer } from '../features/agents/Composer';
 import { InteractionCard } from '../features/agents/InteractionCard';
 import { useAgentSession } from '../features/agents/useAgentSession';
 import { groupTurns, type ActivityEntry, type Message } from '../features/agents/timeline';
-import { addMcpServer, applyWorkspaceChanges, discoverSkills, getJira, getMcpServers, getWorkspaceDiff, removeMcpServer, restoreMcpServer, signInMcp, type AgentSkill, type ImageAttachment, type JiraDraft, type JiraState, type McpServer, type McpConnectionInput } from '../api/agent';
+import { addMcpServer, applyWorkspaceChanges, discoverSkills, getAgentSession, getJira, getMcpServers, getRepositoryBranches, getWorkspaceDiff, githubDiscover, githubPatStatus, prepareGitHubRepository, publishGitHubChanges, removeMcpServer, restoreMcpServer, signInMcp, type AgentSkill, type ImageAttachment, type JiraDraft, type JiraState, type McpServer, type McpConnectionInput } from '../api/agent';
 import { ChangeReview, ChangesCard } from '../features/agents/ChangeReview';
 import { parseDiff } from '../features/agents/diff';
 import { JiraDraftCard, JiraReview, JiraTicketsPage } from '../features/jira/JiraTickets';
@@ -37,6 +37,25 @@ export function Workspace() {
   const navigate = useNavigate();
   const [sidebar, setSidebar] = useState(false);
   const repositoryPickerRef = useRef<HTMLDetailsElement>(null);
+  const branchPickerRef = useRef<HTMLDetailsElement>(null);
+  const [branches, setBranches] = useState<string[]>([]);
+  const [branchSearch, setBranchSearch] = useState('');
+  const [branchMessage, setBranchMessage] = useState('');
+  const [githubConfigured, setGithubConfigured] = useState(false);
+  const [githubRepositories, setGithubRepositories] = useState<{ fullName:string; private:boolean; defaultBranch:string | null }[]>([]);
+  const [githubNextPage, setGithubNextPage] = useState<number | null>(null);
+  const [githubBranches, setGithubBranches] = useState<{ name:string; sha:string }[]>([]);
+  const [githubSelected, setGithubSelected] = useState<{ repository:string; branch:string; sha:string } | null>(null);
+  const [repoSearch, setRepoSearch] = useState('');
+  const [githubMessage, setGithubMessage] = useState('');
+  const [preparingGithub, setPreparingGithub] = useState(false);
+  const preparingGithubRef = useRef(false);
+  const [publishDialog, setPublishDialog] = useState(false);
+  const [publishTitle, setPublishTitle] = useState('');
+  const [publishBody, setPublishBody] = useState('');
+  const [publishing, setPublishing] = useState(false);
+  const [publishVersion, setPublishVersion] = useState('');
+  const [publishError, setPublishError] = useState('');
   const [search, setSearch] = useState(false);
   const [text, setText] = useState('');
   const [images, setImages] = useState<ImageAttachment[]>([]);
@@ -56,6 +75,7 @@ export function Workspace() {
       if (repositoryPickerRef.current && !repositoryPickerRef.current.contains(event.target as Node)) {
         repositoryPickerRef.current.open = false;
       }
+      if (branchPickerRef.current && !branchPickerRef.current.contains(event.target as Node)) branchPickerRef.current.open = false;
     }
     document.addEventListener('pointerdown', dismissRepositoryPicker);
     return () => document.removeEventListener('pointerdown', dismissRepositoryPicker);
@@ -80,6 +100,32 @@ export function Workspace() {
   const reviewRequest = useRef(0);
   const session = useAgentSession();
   const { agent, messages, running } = session;
+  useEffect(() => { void githubPatStatus().then(setGithubConfigured).catch(() => {}); }, []);
+  async function loadGitHubRepositories(page = 1) {
+    setGithubMessage('Loading repositories…');
+    try {
+      const result = await githubDiscover({kind:'repositories',page});
+      setGithubRepositories(previous => page === 1 ? result.repositories ?? [] : [...previous,...result.repositories ?? []]);
+      setGithubNextPage(result.nextPage); setGithubMessage('');
+    } catch (error) { setGithubMessage(error instanceof Error ? error.message : 'Could not load repositories.'); }
+  }
+  async function selectGitHubRepository(repository: { fullName:string; defaultBranch:string | null }) {
+    setGithubMessage('Loading branches…');
+    try {
+      let page: number | null = 1; const items: { name:string; sha:string }[] = [];
+      while (page && items.length < 1000) { const result = await githubDiscover({kind:'branches',repository:repository.fullName,page}); items.push(...result.branches ?? []); page = result.nextPage; }
+      const initial = items.find(item => item.name === repository.defaultBranch) ?? items[0];
+      if (!initial) throw new Error('This repository has no accessible branches.');
+      setGithubBranches(items); setGithubSelected({repository:repository.fullName,branch:initial.name,sha:initial.sha});
+      session.setBranch(''); setGithubMessage(''); if (repositoryPickerRef.current) repositoryPickerRef.current.open = false;
+    } catch (error) { setGithubMessage(error instanceof Error ? error.message : 'Could not load branches.'); }
+  }
+  async function loadBranches() {
+    if (githubSelected) return;
+    setBranchMessage('Loading branches…');
+    try { const result = await getRepositoryBranches(session.repositoryPath); setBranches(result.branches.map(branch => branch.name)); setBranchMessage(''); }
+    catch (error) { setBranches([]); setBranchMessage(error instanceof Error ? error.message : 'Could not load branches.'); }
+  }
   useEffect(() => {
     if (!session.repositoryPath) return;
     let cancelled = false;
@@ -128,7 +174,7 @@ export function Workspace() {
   }, [editingMessage?.id, running]);
 
   async function refreshChanges(showLoading = false) {
-    if (!session.selectedId || session.mode !== 'code') return;
+    if (!session.selectedId || session.mode !== 'code' || publishing) return;
     const version = reviewVersion.current;
     const request = ++reviewRequest.current;
     if (showLoading) setReviewLoading(true);
@@ -143,7 +189,7 @@ export function Workspace() {
     if (!running && !reviewOpen) return;
     const timer = window.setInterval(() => void refreshChanges(), 2500);
     return () => window.clearInterval(timer);
-  }, [session.selectedId, session.mode, running, reviewOpen]);
+  }, [session.selectedId, session.mode, running, reviewOpen, publishing]);
 
   function openReview(path?: string) {
     setFocusedPath(path ?? null); setReviewOpen(true); void refreshChanges(true);
@@ -156,6 +202,22 @@ export function Workspace() {
     try { await applyWorkspaceChanges(session.selectedId, confirmApply); setAppliedVersion(confirmApply); setConfirmApply(null); }
     catch (cause) { setConfirmApply(null); setReviewError(cause instanceof Error ? cause.message : 'Could not apply changes.'); }
     finally { setApplying(false); }
+  }
+  function openPublish() {
+    if (!review || !session.github) return;
+    const pending = session.publication?.status !== 'created' ? session.publication : undefined;
+    setPublishVersion(pending?.version ?? review.version);
+    setPublishTitle(pending?.title ?? (messages.find(message => message.role === 'user')?.text.split('\n')[0].slice(0, 180) || 'Agrippa changes'));
+    setPublishBody(pending?.body ?? ''); setPublishError(''); setPublishDialog(true);
+  }
+  async function publishChanges() {
+    if (!session.selectedId || !publishVersion || !publishTitle.trim() || publishing) return;
+    setPublishing(true); setPublishError('');
+    try { session.setPublication(await publishGitHubChanges(session.selectedId, publishVersion, publishTitle, publishBody)); setPublishDialog(false); }
+    catch (error) {
+      setPublishError(error instanceof Error ? error.message : 'Could not publish the pull request.');
+      try { session.setPublication((await getAgentSession(session.selectedId)).publication); } catch { /* Keep the review open for retry. */ }
+    } finally { setPublishing(false); }
   }
 
   useEffect(() => {
@@ -186,6 +248,7 @@ export function Workspace() {
       setImages([]);
       setSelectedSkills([]);
       setGoal(false);
+      setGithubSelected(null);
       setImageError('');
     }
     setSidebar(false);
@@ -199,7 +262,17 @@ export function Workspace() {
       if (await session.steer(prompt)) setText(current => current.trim() === prompt ? '' : current);
       return;
     }
-    if (!await session.prepareRepository()) return;
+    if (preparingGithubRef.current) return;
+    let repositoryOverride: string | undefined;
+    let preparedSource: { repository:string; branch:string; revision:string } | undefined;
+    if (githubSelected && !session.selectedId) {
+      preparingGithubRef.current = true; setPreparingGithub(true); setGithubMessage('Preparing repository…');
+      try {
+        const prepared = await prepareGitHubRepository(githubSelected.repository,githubSelected.branch,githubSelected.sha);
+        repositoryOverride = prepared.path; preparedSource = prepared; session.setRepositoryPath(prepared.path); setGithubMessage('');
+      } catch (error) { setGithubMessage(error instanceof Error ? error.message : 'Could not prepare repository.'); return; }
+      finally { preparingGithubRef.current = false; setPreparingGithub(false); }
+    } else if (!await session.prepareRepository()) return;
     const sentImages = images;
     const sentSkills = selectedSkills;
     void session.send(prompt, undefined, () => {
@@ -208,7 +281,8 @@ export function Workspace() {
       setSelectedSkills(current => current === sentSkills ? [] : current);
       setImageError('');
       setGoal(false);
-    }, sentImages, sentSkills, goal);
+      if (preparedSource) session.setGithub(preparedSource);
+    }, sentImages, sentSkills, goal, false, repositoryOverride);
   }
 
   async function attachImages(files: File[]) {
@@ -270,7 +344,7 @@ export function Workspace() {
       goal={goal} onGoalChange={setGoal}
       mcpServers={mcpServers} mcpMessage={mcpMessage} mcpLoginUrl={mcpLoginUrl} onMcpOpen={() => void refreshMcp()} onMcpRefresh={() => void refreshMcp()} onMcpLogin={name => void loginMcp(name)} onMcpAdd={addConnection} onMcpRemove={removeConnection} onMcpRestore={name => void restoreConnection(name)}
       images={images} imageError={imageError} attaching={attaching} onAttachImages={files => void attachImages(files)} onRemoveImage={index => setImages(current => current.filter((_, i) => i !== index))}
-      validating={session.validating}
+      validating={session.validating || preparingGithub}
     />
   );
 
@@ -315,21 +389,38 @@ export function Workspace() {
           </div>
           {session.activity && !session.interactions.length && <p className="status" role="status">{session.activity}</p>}
           {session.error && <p className="notice" role="alert">{session.error}</p>}
+          {session.publication?.pullRequest && <p className="status">Draft pull request: <a href={session.publication.pullRequest.url} target="_blank" rel="noopener noreferrer">#{session.publication.pullRequest.number} ↗</a></p>}
+          {session.currentGoal && <div className="goal-controls" aria-label="Current goal"><span className="goal-objective"><strong>Goal</strong> · {session.currentGoal.status} <span>{session.currentGoal.objective}</span></span><div>{session.currentGoal.status === 'paused' && <button disabled={running} onClick={session.resumeGoal}>Resume</button>}<button disabled={running} onClick={() => void session.clearGoal()}>Clear</button></div></div>}
           <JiraDraftCard drafts={jira?.drafts.filter(draft => draft.sessionId === session.selectedId) ?? []} onOpen={setSelectedTicket} />
           {session.mode === 'code' && <ChangesCard files={files} onReview={openReview} />}
           {session.mode === 'code' && !files.length && <div className="workspace-review"><button className="review-button" onClick={() => openReview()}>Review changes</button></div>}
           {session.interactions.map(interaction => <InteractionCard key={interaction.id} interaction={interaction} responding={session.responding} onRespond={answer => void session.respond(interaction.id, answer)} />)}
           {composer}
-          <div className="status">{session.mode === 'code' ? `Full host access · ${session.repositoryPath}` : 'Read-only chat · Start a new chat to make changes'}{session.model && ` · ${session.model.provider}`}</div>
+          <div className="status">{session.mode === 'code' ? `Full host access · ${session.github ? `${session.github.repository} · ${session.github.branch}` : `${session.repositoryPath}${session.branch ? ` · ${session.branch}` : ''}`}` : 'Read-only chat · Start a new chat to make changes'}{session.model && ` · ${session.model.provider}`}</div>
         </div>
       ) : (
         <div className="center">
           <div className="landing">
             <div className="context-line">
-              <details className="repository-picker" ref={repositoryPickerRef}>
-                <summary className="select-button"><Icon name="code" />{session.repositoryPath.split('/').filter(Boolean).at(-1) || 'Choose a repository'}<Icon name="chev" /></summary>
+              <details className="repository-picker" ref={repositoryPickerRef} onToggle={event => { if (event.currentTarget.open && githubConfigured && !githubRepositories.length) void loadGitHubRepositories(); }}>
+                <summary className="select-button"><Icon name="code" />{githubSelected?.repository ?? session.repositoryPath.split('/').filter(Boolean).at(-1) ?? 'Choose a repository'}<Icon name="chev" /></summary>
                 <div className="repository-menu">
-                  <label className="repository-path">Repository path<input aria-label="Repository path" value={session.repositoryPath} disabled={session.validating} onChange={event => session.setRepositoryPath(event.target.value)} placeholder="/absolute/path/to/repository" /></label>
+                  <label className="repository-path">Local repository<input aria-label="Repository path" value={session.repositoryPath} disabled={session.validating || preparingGithub} onChange={event => { setGithubSelected(null); session.setRepositoryPath(event.target.value); }} placeholder="/absolute/path/to/repository" /></label>
+                  {githubConfigured && <div className="github-repositories"><input aria-label="Search GitHub repositories" placeholder="Search GitHub repositories…" value={repoSearch} onChange={event => setRepoSearch(event.target.value)} /><div className="context-heading">GitHub</div>
+                    {githubRepositories.filter(repo => repo.fullName.toLowerCase().includes(repoSearch.toLowerCase())).map(repo => <button type="button" key={repo.fullName} onClick={() => void selectGitHubRepository(repo)}>{repo.fullName}{githubSelected?.repository === repo.fullName && <span>✓</span>}</button>)}
+                    {githubNextPage && <button type="button" onClick={() => void loadGitHubRepositories(githubNextPage)}>Load more</button>}
+                  </div>}
+                  {githubMessage && <p className="repository-message" role="status">{githubMessage}</p>}
+                </div>
+              </details>
+              <details className="repository-picker" ref={branchPickerRef} onToggle={event => { if (event.currentTarget.open) void loadBranches(); }}>
+                <summary className="select-button">⑂ {githubSelected?.branch || session.branch || 'Working tree'}<Icon name="chev" /></summary>
+                <div className="repository-menu branch-menu">
+                  <input aria-label="Search branches" placeholder="Search branches" value={branchSearch} onChange={event => setBranchSearch(event.target.value)} />
+                  {githubSelected ? githubBranches.filter(branch => branch.name.toLowerCase().includes(branchSearch.toLowerCase())).map(branch => <button type="button" aria-pressed={githubSelected.branch === branch.name} key={branch.name} onClick={() => { setGithubSelected({...githubSelected,branch:branch.name,sha:branch.sha}); if (branchPickerRef.current) branchPickerRef.current.open = false; }}>{branch.name}{githubSelected.branch === branch.name && <span>✓</span>}</button>) : <><button type="button" aria-pressed={!session.branch} onClick={() => { session.setBranch(''); if (branchPickerRef.current) branchPickerRef.current.open = false; }}>Working tree <small>Includes local changes</small></button>
+                  {branches.filter(name => name.toLowerCase().includes(branchSearch.toLowerCase())).map(name => <button type="button" aria-pressed={session.branch === name} key={name} onClick={() => { session.setBranch(name); if (branchPickerRef.current) branchPickerRef.current.open = false; }}>{name}{session.branch === name && <span>✓</span>}</button>)}</>}
+                  {branchMessage && <small>{branchMessage}</small>}
+                  <small>Branches start from their committed state.</small>
                 </div>
               </details>
               <span className="select-button"><Icon name="cloud" />{session.model?.provider ?? 'Local workspace'}</span>
@@ -345,16 +436,17 @@ export function Workspace() {
                 </button>
               ))}
             </div>
-            {session.error ? <p className="hint" role="status">{session.error}</p> : agent && (
+            {session.error || githubMessage ? <p className="hint" role="status">{session.error || githubMessage}</p> : agent && (
               <p className="hint">{session.mode === 'code' ? 'Full access allows unsandboxed commands and network access without approval.' : `Read-only repository snapshot at ${agent.revision.slice(0, 8)}.`}</p>
             )}
           </div>
         </div>
       )}
-      {reviewOpen && session.mode === 'code' && session.selectedId && <ChangeReview files={files} running={running} loading={reviewLoading} error={reviewError} applied={!!appliedVersion && (!files.length || appliedVersion === review?.version)} applying={applying} onApply={() => { if (review) setConfirmApply(review.version); }} onClose={() => setReviewOpen(false)} onRefresh={() => void refreshChanges(true)} sessionId={session.selectedId} focusedPath={focusedPath} />}
+      {reviewOpen && session.mode === 'code' && session.selectedId && <ChangeReview files={files} running={running} loading={reviewLoading} error={reviewError} applied={!!appliedVersion && (!files.length || appliedVersion === review?.version)} applying={applying} onApply={() => { if (review) setConfirmApply(review.version); }} onPublish={openPublish} github={!!session.github} onClose={() => setReviewOpen(false)} onRefresh={() => void refreshChanges(true)} sessionId={session.selectedId} focusedPath={focusedPath} />}
     </main>
 
     {selectedTicket && <JiraReview key={selectedTicket.id} selected={selectedTicket} jira={jira} running={running && session.selectedId === selectedTicket.sessionId} onClose={() => setSelectedTicket(null)} onChanged={refreshJira} />}
+    {publishDialog && session.github && <div className="scrim" onClick={() => { if (!publishing) setPublishDialog(false); }}><div className="dialog chat-dialog publish-dialog" role="dialog" aria-modal="true" aria-labelledby="publish-title" onClick={event => event.stopPropagation()}><h2 id="publish-title">Create draft pull request</h2><p>Publish the reviewed changes to {session.github.repository}, based on {session.github.branch}.</p><label>Title<input aria-label="Pull request title" maxLength={200} value={publishTitle} disabled={publishing || !!session.publication && session.publication.status !== 'created'} onChange={event => setPublishTitle(event.target.value)} /></label><label>Description<textarea aria-label="Pull request description" maxLength={20000} rows={5} value={publishBody} disabled={publishing || !!session.publication && session.publication.status !== 'created'} onChange={event => setPublishBody(event.target.value)} /></label>{publishError && <p role="alert">{publishError}</p>}<div className="chat-dialog-actions"><button disabled={publishing} onClick={() => setPublishDialog(false)}>Cancel</button><button className="primary-action" disabled={publishing || !publishTitle.trim()} onClick={() => void publishChanges()}>{publishing ? 'Publishing…' : 'Create draft PR'}</button></div></div></div>}
     {confirmApply && <div className="scrim" onClick={() => { if (!applying) setConfirmApply(null); }}><div className="dialog chat-dialog" role="dialog" aria-modal="true" aria-labelledby="apply-title" onClick={event => event.stopPropagation()}><h2 id="apply-title">Apply changes?</h2><p>Apply the reviewed changes to {session.repositoryPath}? Changes that conflict with the current repository will not be applied.</p><div className="chat-dialog-actions"><button disabled={applying} onClick={() => setConfirmApply(null)}>Cancel</button><button className="primary-action" disabled={applying || running} onClick={() => void applyChanges()}>{applying ? 'Applying…' : 'Apply changes'}</button></div></div></div>}
     {search && <div className="scrim" onClick={() => setSearch(false)}><div className="dialog" role="dialog" aria-label="Search sessions" onClick={event => event.stopPropagation()}><input autoFocus placeholder="Search sessions" aria-label="Search sessions" /><p>Search will be available when session history is connected.</p><button onClick={() => setSearch(false)}>Close</button></div></div>}
     {chatDialog && <div className="scrim" onClick={() => { if (!chatSaving) setChatDialog(null); }}><div className="dialog chat-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-dialog-title" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape' && !chatSaving) setChatDialog(null); }}>

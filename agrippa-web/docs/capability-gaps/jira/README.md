@@ -1,6 +1,6 @@
 # Jira Cloud search, import and issue updates
 
-**Gap.** Existing code covers editable drafts and explicit issue creation with a gateway API token. ISE-agrippa adds user-scoped search, issue lookup, preview/import into the ticket lifecycle, analytics inputs and workflow-specific updates. Keep the existing draft path and its optimistic version check and uncertain-create reconciliation.
+**Gap.** Existing code covers editable drafts, explicit issue creation, and read-only search and issue lookup with a gateway API token. New chats register the `jira_search` and `jira_get_issue` tools; existing threads retain the tool list registered when they started. Search uses the configured gateway account's Jira permissions, not per-user OAuth. ISE-agrippa also adds user-scoped search, preview/import into the ticket lifecycle, analytics inputs and workflow-specific updates. Keep the existing draft path and its optimistic version check and uncertain-create reconciliation. Search has fixture coverage but still needs live Jira Cloud verification when an account is available.
 
 ## ISE implementation
 

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import type { AgentCapability, AgentModel, AgentSkill, ImageAttachment, McpServer, McpConnectionInput } from '../../api/agent';
 import { Icon } from '../../components/Icon';
 import jiraIcon from '../../assets/jira.svg';
@@ -69,11 +70,13 @@ export function Composer({
   const [mcpClientId, setMcpClientId] = useState('');
   const [mcpClientSecret, setMcpClientSecret] = useState('');
   const [mcpScopes, setMcpScopes] = useState('');
+  const [mcpCallbackUrl, setMcpCallbackUrl] = useState('');
   const [savingMcp, setSavingMcp] = useState(false);
   const [editingMcp, setEditingMcp] = useState(false);
   const [hasMcpSecret, setHasMcpSecret] = useState(false);
   const [removingMcp, setRemovingMcp] = useState<string | null>(null);
   const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
   const [skillMention, setSkillMention] = useState<{ start: number; end: number; query: string } | null>(null);
   const [skillIndex, setSkillIndex] = useState(0);
   const matchingSkills = skills.filter(skill => !selectedSkills.includes(skill.name) && skill.name.toLowerCase().includes((skillMention?.query ?? '').toLowerCase()));
@@ -81,7 +84,8 @@ export function Composer({
   const composerRef = useRef<HTMLDivElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const [contextAbove, setContextAbove] = useState(false);
-  const matches = capabilities.filter(item => item.label.toLowerCase().includes((mention?.query ?? '').toLowerCase()));
+  const connectedTools: AgentCapability[] = mcpServers.filter(server => !server.removed && !server.toolsError && server.tools.length > 0 && server.login?.status !== 'pending' && (server.runtimeStatus === 'connected' || server.authStatus === 'oAuth' || server.authStatus === 'bearerToken')).filter(server => !capabilities.some(item => item.label.toLowerCase() === server.name.toLowerCase())).map(server => ({ id: `mcp:${server.name}`, label: server.name, description: 'Connected MCP server', status: `${server.tools.length} ${server.tools.length === 1 ? 'tool' : 'tools'} available` }));
+  const matches = [...capabilities, ...(mention ? connectedTools : [])].filter(item => item.label.toLowerCase().includes((mention?.query ?? '').toLowerCase()));
   const available = (choice: AgentModel) => !homeModelId || (choice.switchableFrom?.includes(homeModelId) ?? choice.id === homeModelId);
 
   useEffect(() => {
@@ -147,7 +151,7 @@ export function Composer({
   useEffect(() => {
     if (!contextOpen && !mention && !skillMention) return;
     function dismiss(event: PointerEvent) {
-      if (!contextRef.current?.contains(event.target as Node) && event.target !== textRef.current) {
+      if (!contextRef.current?.contains(event.target as Node) && !(event.target as Element)?.closest?.('[data-mcp-dialog]') && event.target !== textRef.current) {
         setContextOpen(false);
         setMention(null);
         setSkillMention(null);
@@ -203,9 +207,12 @@ export function Composer({
       event.preventDefault(); selectSkill(matchingSkills[Math.min(skillIndex, matchingSkills.length - 1)]); return;
     }
     if (mention && event.key === 'Escape') { event.preventDefault(); setMention(null); return; }
+    if (mention && matches.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault(); setMentionIndex(index => (index + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length); return;
+    }
     if (mention && matches.length && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      selectCapability(matches[0]);
+      selectCapability(matches[Math.min(mentionIndex, matches.length - 1)]);
       return;
     }
     if (event.key === 'Escape' && inline && !running) { event.preventDefault(); onCancel?.(); return; }
@@ -234,9 +241,11 @@ export function Composer({
         onChange={event => {
           const value = event.target.value;
           const end = event.target.selectionStart;
-          const match = !inline && value.slice(0, end).match(/(?:^|\s)@([\w-]*)$/);
+          const match = !inline && value.slice(0, end).match(/(?:^|\s)@([\w.-]*)$/);
           const slash = !inline && value.slice(0, end).match(/(?:^|\s)\/([\w-]*)$/);
+          if (match && !mention) onMcpOpen?.();
           setMention(match ? { start: end - match[1].length - 1, end, query: match[1] } : null);
+          setMentionIndex(0);
           setSkillMention(slash ? { start: end - slash[1].length - 1, end, query: slash[1] } : null);
           setSkillIndex(0);
           setContextOpen(false);
@@ -259,17 +268,17 @@ export function Composer({
           {(contextOpen || mention) && <div ref={contextMenuRef} className={`context-menu${contextAbove ? ' context-menu-above' : ''}`} role="listbox" aria-label="Available tools">
             {contextPage === 'mcp' && !mention ? <>
               <div className="mcp-header"><button type="button" onClick={() => setContextPage('main')}>← <span>Connections</span></button><button type="button" disabled={running} onClick={onMcpRefresh}>Refresh</button></div>
-              {mcpServers.map(server => <div className="mcp-row" key={server.name}><span>{server.name}</span><small>{server.removed ? 'Removed' : server.login?.status === 'pending' ? 'Signing in' : server.runtimeStatus === 'connected' || server.authStatus === 'oAuth' ? 'Connected' : server.authStatus === 'notLoggedIn' || server.runtimeStatus === 'authenticationRequired' ? 'Needs authentication' : server.runtimeStatus || server.authStatus}</small>
+              {mcpServers.map(server => <div key={server.name}><div className="mcp-row"><span>{server.name}</span><small>{server.removed ? 'Removed' : server.login?.status === 'pending' ? 'Signing in' : server.runtimeStatus === 'connected' || server.authStatus === 'oAuth' ? 'Connected' : server.authStatus === 'notLoggedIn' || server.runtimeStatus === 'authenticationRequired' ? 'Needs authentication' : server.runtimeStatus || server.authStatus}</small>
                 {server.removed ? <button type="button" disabled={running} onClick={() => onMcpRestore?.(server.name)}>Restore</button> : removingMcp === server.name ? <><button type="button" onClick={() => setRemovingMcp(null)}>Cancel</button><button type="button" disabled={running} onClick={() => { void onMcpRemove?.(server.name).then(ok => { if (ok) setRemovingMcp(null); }); }}>Confirm remove</button></> : <>
                   {server.authStatus !== 'unsupported' && server.authStatus !== 'bearerToken' && <button type="button" disabled={server.login?.status === 'pending'} onClick={() => onMcpLogin?.(server.name)}>{server.runtimeStatus === 'connected' || server.authStatus === 'oAuth' ? 'Reconnect' : 'Sign in'}</button>}
-                  {server.managed && <button type="button" disabled={running} onClick={() => { setEditingMcp(true); setMcpName(server.name); setMcpUrl(server.url || ''); setMcpClientId(server.clientId || ''); setMcpClientSecret(''); setMcpScopes((server.scopes || []).join(' ')); setHasMcpSecret(!!server.hasClientSecret); setAddingMcp(true); }}>Edit</button>}
+                  {server.managed && <button type="button" disabled={running} onClick={() => { setEditingMcp(true); setMcpName(server.name); setMcpUrl(server.url || ''); setMcpClientId(server.clientId || ''); setMcpClientSecret(''); setMcpScopes((server.scopes || []).join(' ')); setMcpCallbackUrl(server.callbackUrl || ''); setHasMcpSecret(!!server.hasClientSecret); setAddingMcp(true); }}>Edit</button>}
                   <button type="button" disabled={running} aria-label={`Remove ${server.name}`} onClick={() => setRemovingMcp(server.name)}>Remove</button>
-                </>}</div>)}
+                </>}</div>{server.tools.length > 0 && !server.removed && <details className="mcp-tools"><summary>{server.tools.length} {server.tools.length === 1 ? 'tool' : 'tools'} available</summary><ul>{server.tools.map(tool => <li key={tool}>{tool}</li>)}</ul></details>}{server.toolsError && <div className="mcp-tools-error">Could not load tools</div>}</div>)}
               {!mcpServers.length && <div className="context-empty">{mcpMessage || 'No MCP servers configured'}</div>}
               {mcpServers.length > 0 && mcpMessage && <div className="context-empty">{mcpMessage}</div>}
               {mcpLoginUrl && <a className="mcp-signin-link" href={mcpLoginUrl} target="_blank" rel="noopener noreferrer">Continue sign in ↗</a>}
-              <button type="button" onClick={() => { setEditingMcp(false); setMcpName(''); setMcpUrl(''); setMcpClientId(''); setMcpClientSecret(''); setMcpScopes(''); setHasMcpSecret(false); setAddingMcp(true); }}>＋ <span>Add MCP server</span></button>
-              {addingMcp && <div className="mcp-dialog-backdrop" onClick={event => { if (event.target === event.currentTarget && !savingMcp) { setAddingMcp(false); setMcpClientSecret(''); } }}>
+              <button type="button" onClick={() => { setEditingMcp(false); setMcpName(''); setMcpUrl(''); setMcpClientId(''); setMcpClientSecret(''); setMcpScopes(''); setMcpCallbackUrl(''); setHasMcpSecret(false); setAddingMcp(true); }}>＋ <span>Add MCP server</span></button>
+              {addingMcp && createPortal(<div data-mcp-dialog className="mcp-dialog-backdrop" onClick={event => { if (event.target === event.currentTarget && !savingMcp) { setAddingMcp(false); setMcpClientSecret(''); } }}>
                 <div className="mcp-dialog" role="dialog" aria-modal="true" aria-labelledby="mcp-dialog-title">
                   <div className="mcp-dialog-heading"><h2 id="mcp-dialog-title">{editingMcp ? 'Edit MCP server' : 'Add MCP server'}</h2><button type="button" aria-label="Close" onClick={() => { setAddingMcp(false); setMcpClientSecret(''); }}>×</button></div>
                   <p>{editingMcp ? 'Saving changes disconnects the server. Sign in again to reconnect.' : 'Connect a server to use its tools across chats.'}</p>
@@ -280,18 +289,21 @@ export function Composer({
                   <label>OAuth client ID<input autoComplete="off" value={mcpClientId} onChange={event => setMcpClientId(event.target.value)} /><small>Optional. For servers that require a registered client.</small></label>
                   <label>OAuth client secret<input type="password" autoComplete="new-password" placeholder={hasMcpSecret ? 'Stored — leave blank to keep' : ''} value={mcpClientSecret} onChange={event => setMcpClientSecret(event.target.value)} /><small>Stored privately on this computer.</small></label>
                   <label>OAuth scopes<input autoComplete="off" value={mcpScopes} onChange={event => setMcpScopes(event.target.value)} /><small>Optional. Separate scopes with spaces.</small></label>
+                  <label>OAuth callback URL<input autoComplete="off" placeholder="http://127.0.0.1/callback" value={mcpCallbackUrl} onChange={event => setMcpCallbackUrl(event.target.value)} /><small>Optional. Use the loopback callback registered with your OAuth app.</small></label>
                   {mcpMessage && <div className="mcp-form-message" role="status">{mcpMessage}</div>}
-                  <div className="mcp-dialog-actions"><button type="button" disabled={savingMcp} onClick={() => { setAddingMcp(false); setMcpClientSecret(''); }}>Cancel</button><button type="button" disabled={!mcpName.trim() || !mcpUrl.trim() || (!!mcpClientSecret && !mcpClientId.trim()) || running || savingMcp} onClick={() => { setSavingMcp(true); void onMcpAdd?.({ name: mcpName.trim(), url: mcpUrl.trim(), clientId: mcpClientId.trim(), clientSecret: mcpClientSecret, scopes: mcpScopes.trim(), editing: editingMcp }).then(ok => { if (ok) { setAddingMcp(false); setMcpName(''); setMcpUrl(''); setMcpClientId(''); setMcpClientSecret(''); setMcpScopes(''); } }).finally(() => setSavingMcp(false)); }}>{editingMcp ? 'Save changes' : 'Add server'}</button></div>
+                  <div className="mcp-dialog-actions"><button type="button" disabled={savingMcp} onClick={() => { setAddingMcp(false); setMcpClientSecret(''); }}>Cancel</button><button type="button" disabled={!mcpName.trim() || !mcpUrl.trim() || (!!mcpClientSecret && !mcpClientId.trim()) || running || savingMcp} onClick={() => { setSavingMcp(true); void onMcpAdd?.({ name: mcpName.trim(), url: mcpUrl.trim(), clientId: mcpClientId.trim(), clientSecret: mcpClientSecret, scopes: mcpScopes.trim(), callbackUrl: mcpCallbackUrl.trim(), editing: editingMcp }).then(ok => { if (ok) { setAddingMcp(false); setMcpName(''); setMcpUrl(''); setMcpClientId(''); setMcpClientSecret(''); setMcpScopes(''); setMcpCallbackUrl(''); } }).finally(() => setSavingMcp(false)); }}>{editingMcp ? 'Save changes' : 'Add server'}</button></div>
                 </div>
-              </div>}
+              </div>, document.body)}
             </> : <>
             {!mention && <button type="button" role="option" aria-selected="false" disabled={running || attaching} onClick={() => { setContextOpen(false); fileRef.current?.click(); }}><span aria-hidden="true">＋</span><span>Attach images</span></button>}
             {!mention && <button type="button" role="option" aria-selected={!!goal} disabled={running} onClick={() => { onGoalChange?.(!goal); setContextOpen(false); }}><span>◎</span><span>Goal</span><small>Keep working toward an objective</small></button>}
-            <div className="context-heading">Tools</div>
-            {matches.map(capability => <button type="button" role="option" aria-selected="false" key={capability.id} onClick={() => selectCapability(capability)} title={`${capability.description} · ${capability.status}`}>
+            {!mention && <div className="context-heading">Tools</div>}
+            {matches.map((capability, index) => <button type="button" role="option" aria-selected={!!mention && index === Math.min(mentionIndex, matches.length - 1)} key={capability.id} onMouseEnter={() => setMentionIndex(index)} onClick={() => selectCapability(capability)} title={`${capability.description} · ${capability.status}`}>
               {capability.id === 'jira' && <img className="context-icon" src={jiraIcon} alt="" />}
+              {capability.id.startsWith('mcp:') && <span className="context-icon mcp-mention-icon" aria-hidden="true">◇</span>}
               <span>{capability.label}</span>
               {capability.id === 'jira' && <small>Drafts available</small>}
+              {capability.id.startsWith('mcp:') && <small>MCP · {capability.status}</small>}
             </button>)}
             {!matches.length && <div className="context-empty">No matching tools</div>}
             {!mention && <button type="button" role="option" aria-selected="false" onClick={() => { setContextPage('mcp'); onMcpOpen?.(); }}><span>◇</span><span>MCP</span><small>›</small></button>}

@@ -1,6 +1,8 @@
 # GitHub repository selection, branches and pull requests
 
-**Gap.** agrippa-web can work in a private local clone, show a diff, apply it locally and export a patch. ISE-agrippa can select indexed remote repositories and branches, work in GitHub-backed checkouts and publish a branch or PR. It also has a separate greenfield repository creation mode.
+**Gap.** agrippa-web can select GitHub repositories and branches using a gateway PAT, create a local checkout, review changes and publish a draft PR. It can also work from local Git repositories and export patches. The PAT flow has fixture tests and was verified against a disposable draft PR. ISE-agrippa additionally supports indexed repository discovery, multi-repo work and greenfield repository creation.
+
+The separate read-only GitHub MCP discovery endpoint (`POST /api/agent/github/discover`) uses the official GitHub MCP server. GitHub OAuth connection support remains separate from the PAT-backed checkout and publishing workflow. The PAT currently belongs to the local gateway rather than individual users; AWS deployment requires isolated workers and per-user authorization.
 
 ## ISE implementation
 

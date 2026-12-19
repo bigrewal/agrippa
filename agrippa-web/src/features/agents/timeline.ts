@@ -40,9 +40,16 @@ export function groupTurns(messages: Message[]): TranscriptTurn[] {
     turn.items.push(message);
   }
   return turns.map(({ id, prompt, items }) => {
-    const last = items.at(-1);
-    const answer = last?.role === 'agent' ? last : undefined;
-    return { id, prompt, activity: answer ? items.slice(0, -1) : items, answer };
+    // Completed turns can receive bookkeeping or tool events after the final
+    // message. Keep the latest response visible, while retaining all activity.
+    let answerIndex = items.at(-1)?.role === 'agent' ? items.length - 1 : -1;
+    if (answerIndex < 0 && prompt?.turnStatus) {
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].role === 'user') break;
+        if (items[i].role === 'agent') { answerIndex = i; break; }
+      }
+    }
+    return { id, prompt, activity: items.filter((_, index) => index !== answerIndex), answer: answerIndex < 0 ? undefined : items[answerIndex] };
   });
 }
 

@@ -10,8 +10,11 @@ export interface AgentStatus {
 export interface AgentCapability { id: string; label: string; description: string; status: string }
 export interface ImageAttachment { name: string; url: string }
 export interface AgentSkill { name: string; description: string }
-export interface McpServer { name: string; authStatus: string; runtimeStatus: string | null; tools: string[]; toolsError: boolean; managed: boolean; url?: string; clientId?: string; hasClientSecret?: boolean; scopes?: string[]; removed?: boolean; login?: { status: string; error?: string | null } | null }
-export interface McpConnectionInput { name: string; url: string; clientId: string; clientSecret: string; scopes: string; editing?: boolean }
+export interface AgentGoal { objective: string; status: string; tokensUsed: number }
+export interface GitHubSource { repository: string; branch: string; revision: string; canPush?: boolean }
+export interface GitHubPublication { status: 'preparing' | 'prepared' | 'pushed' | 'created'; version: string; title: string; body: string; branch: string; base: string; pullRequest?: { number: number; url: string; draft: boolean } }
+export interface McpServer { name: string; authStatus: string; runtimeStatus: string | null; tools: string[]; toolsError: boolean; managed: boolean; url?: string; clientId?: string; callbackUrl?: string; hasClientSecret?: boolean; scopes?: string[]; removed?: boolean; login?: { status: string; error?: string | null } | null }
+export interface McpConnectionInput { name: string; url: string; clientId: string; clientSecret: string; scopes: string; callbackUrl: string; editing?: boolean }
 export async function addMcpServer(connection: McpConnectionInput): Promise<void> {
   const response = await fetch('/api/agent/mcp/servers', { method: connection.editing ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(connection) });
   const result = await response.json();
@@ -61,14 +64,16 @@ export interface AgentModel {
 }
 
 export interface AgentInteraction {
-  id: string; kind: 'command' | 'file' | 'question' | 'elicitation'; itemId: string;
+  id: string; kind: 'command' | 'file' | 'permissions' | 'question' | 'elicitation'; itemId: string;
+  source?: string;
   reason?: string; command?: string; cwd?: string; grantRoot?: string;
   networkApprovalContext?: unknown; additionalPermissions?: unknown; decisions?: string[];
+  decisionDetails?: { id: string; label: string; details: unknown }[];
   questions?: { id: string; header: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description: string }[] | null }[];
   isBlocking?: boolean;
-  elicitation?: { mode: 'form' | 'url'; message: string; serverName: string; url?: string; schema?: { required?: string[]; properties: Record<string, { type: string; title?: string; description?: string; enum?: string[]; format?: string }> } };
+  elicitation?: { mode: 'form' | 'url' | 'json'; message: string; serverName: string; url?: string; schema?: { required?: string[]; properties: Record<string, { type: string; title?: string; description?: string; choices?: { value: string; label: string }[]; format?: string }> } };
 }
-export type InteractionResponse = { decision: string } | { answers: Record<string, string> } | { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, string> };
+export type InteractionResponse = { decision: string } | { answers: Record<string, string> } | { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> };
 
 export interface JiraDraft {
   id: string; sessionId: string; runId: string; projectKey: string; issueType: string; summary: string; description: string;
@@ -88,16 +93,19 @@ export type AgentEvent =
   | { type: 'interaction'; interaction: AgentInteraction }
   | { type: 'interaction_resolved'; interactionId: string; outcome: string; summary?: { question: string; answer: string }[] }
   | { type: 'jira_draft'; draft: JiraDraft }
-  | { type: 'goal'; goal: { objective: string; status: string; tokensUsed: number } | null }
+  | { type: 'goal'; goal: AgentGoal | null }
   | { type: 'done'; status: 'completed' | 'interrupted' | 'failed'; message?: string };
 
 export interface SavedChatSummary {
-  id: string; title: string; updatedAt: string; modelId: string; homeModelId: string; effort: string | null; mode?: 'ask' | 'code'; repositoryPath?: string;
+  id: string; title: string; updatedAt: string; modelId: string; homeModelId: string; effort: string | null; mode?: 'ask' | 'code'; repositoryPath?: string; branch?: string;
 }
 export interface SavedChat extends SavedChatSummary {
   threadId: string | null;
   activeRunId: string | null;
   running: boolean;
+  goal?: AgentGoal | null;
+  github?: GitHubSource;
+  publication?: GitHubPublication;
   events: { requestId: string; prompt?: string; images?: ImageAttachment[]; skills?: string[]; event?: AgentEvent }[];
 }
 
@@ -151,6 +159,29 @@ export async function validateRepository(path: string): Promise<string> {
   return (await response.json()).path;
 }
 
+export async function getRepositoryBranches(path: string): Promise<{ current: string | null; branches: { name: string; revision: string }[] }> {
+  const response = await fetch('/api/agent/repositories/branches', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
+  if (!response.ok) { const error = await response.json().catch(() => null); throw new Error(error?.error || 'Could not load branches.'); }
+  return response.json();
+}
+
+export async function githubPatStatus(): Promise<boolean> {
+  const response = await fetch('/api/agent/github/pat/status');
+  return response.ok && (await response.json()).configured === true;
+}
+export async function githubDiscover(data: { kind: 'repositories' | 'branches'; repository?: string; page?: number }): Promise<{ repositories?: { fullName: string; private: boolean; defaultBranch: string | null }[]; branches?: { name: string; sha: string }[]; nextPage: number | null }> {
+  const response = await fetch('/api/agent/github/pat/discover', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data) });
+  const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Could not browse GitHub.'); return result;
+}
+export async function prepareGitHubRepository(repository: string, branch: string, sha: string): Promise<{ path: string; repository: string; branch: string; revision: string }> {
+  const response = await fetch('/api/agent/github/pat/prepare', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({repository,branch,sha}) });
+  const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Could not open GitHub repository.'); return result;
+}
+export async function publishGitHubChanges(id: string, version: string, title: string, body: string): Promise<GitHubPublication> {
+  const response = await fetch(`/api/agent/sessions/${id}/publish`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({version,title,body}) });
+  const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Could not publish the pull request.'); return result.publication;
+}
+
 export async function saveChatSettings(id: string, modelId: string, effort: string | null) {
   const response = await fetch(`/api/agent/sessions/${id}/settings`, {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modelId, effort }),
@@ -176,11 +207,12 @@ export async function getAgentStatus(signal: AbortSignal): Promise<AgentStatus> 
   return response.json();
 }
 
-async function post(sessionId: string, operation: 'turns' | 'interrupt' | 'steer' | 'respond', data: object) {
+async function post(sessionId: string, operation: 'turns' | 'interrupt' | 'steer' | 'respond', data: object, signal?: AbortSignal) {
   const response = await fetch(`/api/agent/sessions/${sessionId}/${operation}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
+    signal,
   });
   if (!response.ok) {
     const error = await response.json().catch(() => null);
@@ -204,32 +236,46 @@ export async function streamTurn(
   images?: ImageAttachment[],
   skills?: string[],
   goal?: boolean,
+  resumeGoal?: boolean,
+  branch?: string,
 ) {
-  const response = await post(sessionId, 'turns', { requestId, prompt, followup, modelId, effort, mode, repositoryPath, ...(editOf ? { editOf } : {}), ...(images?.length ? { images } : {}), ...(skills?.length ? { skills } : {}), ...(goal ? { goal } : {}) });
+  const controller = new AbortController();
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  const refreshWatchdog = () => { clearTimeout(watchdog); watchdog = setTimeout(() => controller.abort(), 20_000); };
+  const response = await post(sessionId, 'turns', { requestId, prompt, followup, modelId, effort, mode, repositoryPath, ...(editOf ? { editOf } : {}), ...(images?.length ? { images } : {}), ...(skills?.length ? { skills } : {}), ...(goal ? { goal } : {}), ...(resumeGoal ? { resumeGoal } : {}), ...(branch ? { branch } : {}) }, controller.signal);
   if (!response.body || !response.headers.get('content-type')?.includes('application/x-ndjson')) {
     throw new Error('The agent API did not return a stream.');
   }
   onAccepted?.();
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
+  refreshWatchdog();
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) throw new Error('The agent stream ended before the turn finished.');
+      refreshWatchdog();
       pending += value;
       let end = pending.indexOf('\n');
       while (end !== -1) {
-        const event: AgentEvent = JSON.parse(pending.slice(0, end));
+        const event: AgentEvent | { type: 'heartbeat' } = JSON.parse(pending.slice(0, end));
         pending = pending.slice(end + 1);
+        if (event.type === 'heartbeat') { end = pending.indexOf('\n'); continue; }
         onEvent(event);
         if (event.type === 'done') return event.status;
         end = pending.indexOf('\n');
       }
     }
   } finally {
-    await reader.cancel().catch(() => {});
+    clearTimeout(watchdog);
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+export async function clearAgentGoal(sessionId: string): Promise<void> {
+  const response = await fetch(`/api/agent/sessions/${sessionId}/goal`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'clear' }) });
+  if (!response.ok) { const result = await response.json().catch(() => null); throw new Error(result?.error || 'Could not clear the goal.'); }
 }
 
 export async function interruptTurn(sessionId: string, requestId: string) {

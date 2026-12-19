@@ -22,9 +22,9 @@ const oauth = createServer(async (req, res) => {
   const url = new URL(req.url, issuer);
   const json = (status, value, headers = {}) => res.writeHead(status, {'content-type':'application/json',...headers}).end(JSON.stringify(value));
   if (url.pathname === '/.well-known/oauth-protected-resource/mcp' || url.pathname === '/.well-known/oauth-protected-resource') return json(200,{resource:`${issuer}/mcp`,authorization_servers:[issuer]});
-  if (url.pathname === '/.well-known/oauth-authorization-server') return json(200,{issuer,authorization_endpoint:`${issuer}/authorize`,token_endpoint:`${issuer}/token`,...(registered ? {} : {registration_endpoint:`${issuer}/register`}),response_types_supported:['code'],grant_types_supported:['authorization_code','refresh_token'],token_endpoint_auth_methods_supported:registered ? ['client_secret_basic','client_secret_post'] : ['none'],code_challenge_methods_supported:['S256']});
+  if (url.pathname === '/.well-known/oauth-authorization-server') return json(200,{issuer,authorization_endpoint:`${issuer}/authorize`,token_endpoint:`${issuer}/token`,...(registered ? {authorization_response_iss_parameter_supported:true} : {registration_endpoint:`${issuer}/register`}),response_types_supported:['code'],grant_types_supported:['authorization_code','refresh_token'],token_endpoint_auth_methods_supported:registered ? ['client_secret_basic','client_secret_post'] : ['none'],code_challenge_methods_supported:['S256']});
   if (url.pathname === '/register') { const registration=JSON.parse(body); registrations++; return json(201,{client_id:'fixture-client',redirect_uris:registration.redirect_uris,token_endpoint_auth_method:'none'}); }
-  if (url.pathname === '/authorize') { challenge=url.searchParams.get('code_challenge'); const callback=new URL(url.searchParams.get('redirect_uri')); callback.searchParams.set('code','fixture-code'); callback.searchParams.set('state',url.searchParams.get('state')); res.writeHead(302,{location:callback.href}).end(); return; }
+  if (url.pathname === '/authorize') { challenge=url.searchParams.get('code_challenge'); const callback=new URL(url.searchParams.get('redirect_uri')); callback.searchParams.set('code','fixture-code'); callback.searchParams.set('state',url.searchParams.get('state')); if(registered) callback.searchParams.set('iss',issuer); res.writeHead(302,{location:callback.href}).end(); return; }
   if (url.pathname === '/token') { const form=new URLSearchParams(body); if (registered && req.headers.authorization !== `Basic ${Buffer.from(`fixture-client:${clientSecret}`).toString('base64')}` && (form.get('client_id') !== 'fixture-client' || form.get('client_secret') !== clientSecret)) return json(401,{error:'invalid_client'}); grants.push(form.get('grant_type')); if (form.get('grant_type') === 'authorization_code') { const digest=createHash('sha256').update(form.get('code_verifier') || '').digest('base64url'); if (digest !== challenge) return json(400,{error:'invalid_grant'}); } else if (form.get('refresh_token') !== refreshToken) { invalidGrants++; return json(400,{error:'invalid_grant'}); } validToken=`fixture-access-${++tokenCounter}`; refreshToken=`fixture-refresh-${tokenCounter}`; return json(200,{access_token:validToken,token_type:'Bearer',refresh_token:refreshToken,expires_in:3600}); }
   if (url.pathname === '/mcp') {
     if (req.headers.authorization !== `Bearer ${validToken}` || !validToken) return json(401,{error:'unauthorized'},{'www-authenticate':`Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource/mcp"`});
@@ -50,8 +50,9 @@ try {
   async function turn(id,followup=false) { const response=await req(`/api/agent/sessions/${id}/turns`,'POST',{requestId:randomUUID(),prompt:'Use the MCP fixture',followup,mode:'code',repositoryPath:repo,modelId:'amazon-bedrock-runtime:global.xai.grok-4.7'}); assert.equal(response.status,200,await response.clone().text()); const events=(await response.text()).trim().split('\n').map(JSON.parse); assert.equal(events.at(-1).status,'completed',JSON.stringify(events.at(-1))); return events; }
   const first=randomUUID(), second=randomUUID();
   for (const id of [first,second]) { const events=await turn(id); assert(!events.some(event=>event.type==='tool' && event.tool==='MCP')); }
-  const connection={name:'oauth_fixture',url:`${issuer}/mcp`,...(registered ? {clientId:'fixture-client',clientSecret,scopes:'read:user'} : {})};
+  const connection={name:'oauth_fixture',url:`${issuer}/mcp`,...(registered ? {clientId:'fixture-client',clientSecret,scopes:'read:user',callbackUrl:'http://127.0.0.1/callback'} : {})};
   assert.equal((await req('/api/agent/mcp/servers','POST',{name:'invalid',url:`${issuer}/mcp`,clientSecret:'secret-without-id'})).status,400);
+  assert.equal((await req('/api/agent/mcp/servers','POST',{name:'invalid',url:`${issuer}/mcp`,clientId:'fixture-client',callbackUrl:'https://example.com/callback'})).status,400, 'Callbacks must stay on loopback.');
   await checked(await req('/api/agent/mcp/servers','POST',connection),201);
   if (registered) assert.equal((await stat(join(root,'data','mcp-servers.toml'))).mode & 0o777, 0o600, 'Client configuration must be private.');
   if (registered) {
@@ -64,6 +65,7 @@ try {
     const denied = await checked(await req('/api/agent/mcp/servers/oauth_fixture/login','POST',{}));
     const deniedUrl = new URL(denied.authorizationUrl), deniedCallback = new URL(deniedUrl.searchParams.get('redirect_uri'));
     deniedCallback.searchParams.set('error','access_denied'); deniedCallback.searchParams.set('state',deniedUrl.searchParams.get('state'));
+    if (registered) deniedCallback.searchParams.set('iss',issuer);
     await fetch(deniedCallback.href,{signal:AbortSignal.timeout(10000)}).catch(() => {});
     let deniedStatus;
     for (let i=0;i<100;i++) { const result=await checked(await req('/api/agent/mcp/servers')); deniedStatus=result.servers.find(server=>server.name==='oauth_fixture')?.login?.status; if (deniedStatus==='error') break; await new Promise(resolve=>setTimeout(resolve,100)); }
@@ -73,6 +75,7 @@ try {
   assert.equal(tokenCounter,0,'An OAuth denial must not store a token.');
   async function login() {
     const result=await checked(await req('/api/agent/mcp/servers/oauth_fixture/login','POST',{}));
+    if (registered) assert.equal(new URL(new URL(result.authorizationUrl).searchParams.get('redirect_uri')).pathname, '/callback', 'Use the exact registered callback path.');
     const auth=await fetch(result.authorizationUrl,{signal:AbortSignal.timeout(20000)}); assert(auth.ok);
     for (let i=0;i<100;i++) { const {servers}=await checked(await req('/api/agent/mcp/servers')); const current=servers.find(server=>server.name==='oauth_fixture'); if (current?.login?.status==='connected') return; if (current?.login?.status==='error') throw new Error('OAuth completion failed'); await new Promise(resolve=>setTimeout(resolve,100)); }
     throw new Error('OAuth completion timed out');
