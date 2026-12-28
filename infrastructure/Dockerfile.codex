@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+ARG RUST_VERSION=1.99.1
+FROM python:3.12-slim-bookworm AS v8
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN mkdir -p .cargo && touch .cargo/config.toml && sh /src/.agrippa-prebuilt-v8.sh
+
+FROM rust:${RUST_VERSION}-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates clang cmake git libclang-dev libssl-dev pkg-config protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+COPY --from=v8 /src/.cargo/config.toml /src/.cargo/config.toml
+COPY --from=v8 /opt/codex-v8/ /opt/codex-v8/
+COPY --from=v8 /tmp/codex-v8-build/ /tmp/codex-v8-build/
+ENV RUSTY_V8_ARCHIVE=/opt/codex-v8/archive.a.gz \
+    RUSTY_V8_SRC_BINDING_PATH=/opt/codex-v8/binding.rs
+WORKDIR /src/codex-rs
+ARG CARGO_BUILD_JOBS=5
+# Keep release optimization with native objects throughout the dependency graph.
+ENV CARGO_PROFILE_RELEASE_LTO=off \
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    CARGO_PROFILE_RELEASE_STRIP=symbols
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/codex-rs/target \
+    cargo build --locked --release --bin codex && install -m 0755 target/release/codex /usr/local/bin/codex
+FROM scratch
+COPY --from=build /usr/local/bin/codex /codex

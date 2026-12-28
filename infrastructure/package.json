@@ -1,0 +1,16 @@
+{
+  "name": "agrippa-infrastructure",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "cdk": "cdk",
+    "test": "node --test dev-stack.test.mjs"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.259.0",
+    "constructs": "^10.4.4"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.1100.0"
+  }
+}
