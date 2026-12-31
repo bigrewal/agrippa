@@ -5,5 +5,5 @@ import { router } from './app/router';
 import './styles/global.css';
 
 createRoot(document.getElementById('root')!).render(
-  <React.StrictMode><RouterProvider router={router} /></React.StrictMode>,
+  <React.StrictMode><React.Suspense fallback={null}><RouterProvider router={router} /></React.Suspense></React.StrictMode>,
 );

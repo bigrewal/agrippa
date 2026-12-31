@@ -1,4 +1,5 @@
 export interface AgentStatus {
+  accountLabel?: string;
   hosted?: boolean;
   codingWorker?: 'docker' | 'agentcore';
   repository: string;

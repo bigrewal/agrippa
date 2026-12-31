@@ -50,9 +50,9 @@ const publicOrigin = 'https://agrippa.example.com';
 const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const kid = randomUUID();
 const fixtureKey = { ...publicKey.export({ format: 'jwk' }), kid, alg: 'ES256', use: 'sig' };
-const signed = (sub, header = {}) => {
+const signed = (sub, header = {}, profile = {}) => {
   const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-  const message = encode({ kid, alg: 'ES256', signer: alb, client, iss: issuer, exp: Math.floor(Date.now() / 1000) + 900, ...header }) + '.' + encode({ sub });
+  const message = encode({ kid, alg: 'ES256', signer: alb, client, iss: issuer, exp: Math.floor(Date.now() / 1000) + 900, ...header }) + '.' + encode({ ...profile, sub });
   return message + '.' + sign('sha256', Buffer.from(message), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
 };
 let gateway, origin;
@@ -187,7 +187,7 @@ function raw(path, { jwt, data, method = 'GET', headers = {}, signal = AbortSign
 
 async function call(path, jwt, status = 200, options = {}) {
   const res = await raw(path, { jwt, ...options });
-  assert.equal(res.status, status, res.text);
+  assert.equal(res.status, status, res.text.slice(0, 500));
   return res;
 }
 const api = '/api/agent';
@@ -1117,12 +1117,22 @@ try {
     if (testKnowledgeChat || testToolCatalog) await uploadDeploymentNote(signed('browser-pilot'));
     const previewPort = Number(process.env.AGRIPPA_FIXTURE_PREVIEW_PORT || 8766);
     const previewOrigin = 'http://localhost:' + previewPort;
+    const previewLogin = process.argv.includes('--login');
+    const previewCookie = 'AgrippaFixtureSession=1';
     const preview = createServer((req, res) => {
+      const path = new URL(req.url, previewOrigin).pathname;
+      const signingIn = previewLogin && req.method === 'GET' && path === '/auth/sign-in';
+      const signedIn = !previewLogin || signingIn || req.headers.cookie?.split(/;\s*/).includes(previewCookie);
       const upstream = request(origin + req.url, { method: req.method, headers: {
-        ...req.headers, host: 'agrippa.example.com', 'x-amzn-oidc-data': signed('browser-pilot'),
+        ...req.headers, host: 'agrippa.example.com', 'x-amzn-oidc-data': signedIn ? signed('browser-pilot', {}, { name: 'Preview User' }) : '',
         ...(req.headers.origin === previewOrigin && { origin: publicOrigin }),
       } }, response => {
         if ((testTicket || testJiraWork) && req.url?.endsWith('/steer') && response.statusCode === 202) model.finishSteering?.();
+        if (signingIn && response.statusCode === 303) response.headers['set-cookie'] = previewCookie + '; Path=/; HttpOnly; SameSite=Lax';
+        if (previewLogin && path === api + '/signout' && response.statusCode === 303) {
+          response.headers.location = '/signed-out';
+          response.headers['set-cookie'] = previewCookie + '; Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
+        }
         res.writeHead(response.statusCode, response.headers);
         response.pipe(res);
       });
@@ -1158,9 +1168,26 @@ try {
   } else if (testWorker) {
     await verifyAgentCore();
   } else {
-    const amy = signed('amy'), joe = signed('joe');
+    const amy = signed('amy', {}, { name: 'Amy Example', email: 'amy@example.test' });
+    const joe = signed('joe', {}, { email: 'joe@example.test' });
     await call('/healthz', undefined);
-    await call('/', undefined, 401);
+    assert.equal((await call('/', undefined, 303)).headers.location, '/login');
+    const deepLink = '/knowledge?connect=atlassian';
+    const next = '?' + new URLSearchParams({ next: deepLink });
+    assert.equal((await call(deepLink, undefined, 303)).headers.location, '/login' + next);
+    for (const path of ['/login', '/signed-out']) {
+      const page = await call(path, undefined);
+      assert.equal(page.headers['cache-control'], 'no-store');
+      assert.match(page.headers['content-type'], /^text\/html/);
+      const asset = page.text.match(/src="(\/assets\/[^"\s]+\.js)"/)[1];
+      await call(asset, undefined);
+    }
+    assert.equal((await call('/auth/sign-in' + next, amy, 303)).headers.location, deepLink);
+    assert.match((await call('/auth/sign-in' + next, undefined, 303)).headers.location, /^\/login\?error=sign-in/);
+    for (const target of ['//example.net', '/\\example.net', '/api/agent/status', '/auth/sign-in', 'https://example.net']) {
+      const response = await call('/auth/sign-in?' + new URLSearchParams({ next: target }), amy, 303);
+      assert.equal(response.headers.location, '/');
+    }
     await call(api + '/status', undefined, 401, { headers: { 'x-amzn-oidc-identity': 'amy' } });
     await call(api + '/status', amy, 403, { headers: { host: 'other.example.com' } });
     await call(api + '/status', signed('amy', { signer: alb + '1' }), 401);
@@ -1171,15 +1198,15 @@ try {
     await call(api + '/status', forged, 401);
     const status = parse(await call(api + '/status', amy));
     assert.equal(status.hosted, true);
+    assert.equal(status.accountLabel, 'Amy Example');
+    assert.equal(parse(await call(api + '/status', joe)).accountLabel, 'joe@example.test');
+    assert.equal(parse(await call(api + '/status', signed('no-profile'))).accountLabel, undefined);
     assert.deepEqual(status.capabilities, []);
     assert.deepEqual(status.models.map(({ id }) => id), [status.defaultModelId]);
     assert.equal(status.repositoryPath, '');
     const html = await call('/knowledge', amy);
     assert.match(html.text, /id="root"/);
     assert.match(html.headers['content-security-policy'], /frame-ancestors 'none'/);
-    const asset = html.text.match(/src="(\/assets\/[^"]+\.js)"/)[1];
-    await call(asset, undefined, 401);
-    await call(asset, amy);
     await call(api + '/github/pat/prepare', amy, 404, { method: 'POST', data: {} });
     await call(api + '/mcp/servers', amy, 404);
     await call(api + '/atlassian/connect', amy, 404, { method: 'POST', data: {} });

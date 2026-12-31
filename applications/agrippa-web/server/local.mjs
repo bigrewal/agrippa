@@ -1556,12 +1556,12 @@ function validateImages(value) {
 const server = createServer(async (request, response) => {
   const host = request.headers.host || '';
   const origin = request.headers.origin;
-  let url, hostedOwner, hostedWorker;
+  let url, hostedOwner, hostedWorker, accountLabel;
   if (hosted) {
     if (request.method === 'GET' && request.url === '/healthz') return json(response, 200, { status: 'ok' });
     const identity = await hostedIdentity(hosted, request, response);
     if (!identity) return;
-    ({ url, owner: hostedOwner } = identity);
+    ({ url, owner: hostedOwner, accountLabel } = identity);
     hostedWorker = !repositoryAccess || repositoryAccess.allows(hostedOwner, agentCore.name) ? agentCore : null;
     if (!url.pathname.startsWith('/api/')) return serveHostedAsset(hosted, request.method, url.pathname, response);
     if (request.method === 'POST' && url.pathname === '/api/agent/signout') return hostedSignOut(hosted, response);
@@ -1658,7 +1658,7 @@ const server = createServer(async (request, response) => {
       .filter(([, choice]) => choice.provider === enabledProvider)
       .map(([id, { provider, ...choice }]) => ({ id, ...choice, provider: provider.label,
         switchableFrom: [...choices.entries()].filter(([, home]) => canRoute(home, { provider, ...choice })).map(([homeId]) => homeId) })));
-    return json(response, 200, { ...(hosted ? { hosted: true, repository: '', repositoryPath: '', revision: '' }
+    return json(response, 200, { ...(hosted ? { hosted: true, accountLabel, repository: '', repositoryPath: '', revision: '' }
       : { repository: basename(repository), repositoryPath: repository, revision: snapshot.revision }), defaultModelId, models,
       ...(dockerImage ? { codingWorker: 'docker' } : {}),
       ...(hostedWorker ? { codingWorker: 'agentcore', repository: hostedWorker.name, revision: hostedWorker.revision } : {}),

@@ -1,3 +1,4 @@
+import '@fontsource-variable/inter';
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -113,6 +114,7 @@ export function Workspace() {
   const session = useAgentSession();
   const { agent, messages, running } = session;
   const hosted = agent?.hosted === true;
+  const accountLabel = agent?.accountLabel ?? 'Signed in';
   const agentCore = session.worker === 'agentcore';
   const trackedRepository = reviewRepository?.sessionId === session.selectedId ? session.repositories.find(repo => repo.id === reviewRepository.id) : undefined;
   const review = reviewPatch?.sessionId === session.selectedId && reviewPatch?.repositoryId === trackedRepository?.id ? reviewPatch : null;
@@ -446,7 +448,11 @@ export function Workspace() {
         </div>
       </div>) : <div className="empty-side">No recent sessions</div>}
       <div className="bottom">{hosted ? <details className="hosted-account">
-        <summary className="profile"><span className="avatar">A</span>Agrippa workspace<Icon name="chev" /></summary>
+        <summary className="profile">
+          <span className="avatar" aria-hidden="true">{Array.from(accountLabel)[0]?.toLocaleUpperCase()}</span>
+          <bdi className="profile-label" title={accountLabel}>{accountLabel}</bdi>
+          <Icon name="chev" />
+        </summary>
         <form method="post" action="/api/agent/signout"><button type="submit">Sign out</button></form>
       </details> : <button className="profile" onClick={() => visit('/customize')}><span className="avatar">A</span>Agrippa workspace</button>}</div>
     </aside>

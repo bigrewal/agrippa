@@ -14,6 +14,7 @@
     "@aws-sdk/client-bedrock-runtime": "3.1197.0",
     "@aws-sdk/client-lambda": "^3.1196.0",
     "@aws-sdk/client-secrets-manager": "^3.1196.0",
+    "@fontsource-variable/inter": "6.0.2",
     "@smithy/hash-node": "^4.5.2",
     "@smithy/node-http-handler": "4.14.2",
     "@smithy/signature-v4": "^5.7.6",

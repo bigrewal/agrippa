@@ -9,6 +9,20 @@ const mime = {
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
   '.ico': 'image/x-icon', '.woff2': 'font/woff2',
 };
+const workspacePaths = new Set(['/', '/knowledge', '/planning', '/tickets', '/changes']);
+const publicPages = new Set(['/login', '/signed-out']);
+const isAsset = path => /^\/assets\/[A-Za-z0-9_.-]+$/.test(path);
+const isRead = method => method === 'GET' || method === 'HEAD';
+
+function redirect(response, location) {
+  response.writeHead(303, { Location: location, 'Cache-Control': 'no-store' }).end();
+}
+
+function signInDestination(hosted, value) {
+  if (!value?.startsWith('/') || value.startsWith('//') || value.length > 2048 || /[\\\u0000-\u001f\u007f]/.test(value)) return '/';
+  const url = new URL(value, hosted.publicUrl);
+  return url.origin === hosted.publicUrl.origin && workspacePaths.has(url.pathname) ? url.pathname + url.search + url.hash : '/';
+}
 
 function authUnavailable(response, status, message) {
   response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -63,7 +77,7 @@ export function hostedRepositoryAccess(hosted, worker, env) {
   return { repository, allows: (owner, repo) => owners.has(owner) && repo?.toLowerCase() === repository };
 }
 
-export async function hostedIdentity(hosted, request, response) {
+function hostedRequest(hosted, request, response) {
   const method = request.method;
   if (request.headers.host !== hosted.publicUrl.host || !request.url?.startsWith('/') || request.url.startsWith('//')) {
     authUnavailable(response, 403, 'Use the configured Agrippa HTTPS hostname.');
@@ -74,13 +88,16 @@ export async function hostedIdentity(hosted, request, response) {
   catch { authUnavailable(response, 400, 'Invalid request URL.'); return null; }
   if (url.origin !== hosted.publicUrl.origin ||
       (request.headers.origin && request.headers.origin !== hosted.publicUrl.origin) ||
-      (!['GET', 'HEAD'].includes(method) && request.headers.origin !== hosted.publicUrl.origin) ||
+      (!isRead(method) && request.headers.origin !== hosted.publicUrl.origin) ||
       (url.pathname.startsWith('/api/') && request.headers['sec-fetch-site'] === 'cross-site' &&
         !(method === 'GET' && url.pathname === '/api/agent/atlassian/callback'))) {
     authUnavailable(response, 403, 'Agrippa accepts same-origin API requests.');
     return null;
   }
-  const jwt = request.headers['x-amzn-oidc-data'];
+  return url;
+}
+
+async function verifiedIdentity(hosted, jwt) {
   try {
     if (typeof jwt !== 'string' || jwt.length > 16_384) throw new Error('Missing identity.');
     const header = JSON.parse(Buffer.from(jwt.split('.')[0], 'base64url').toString('utf8'));
@@ -89,13 +106,39 @@ export async function hostedIdentity(hosted, request, response) {
       throw new Error('Unexpected or expired ALB identity.');
     }
     // Do not consume any identity claims until the signature and ALB/app client are verified.
-    const { sub } = await hosted.verifier.verify(jwt);
+    const { sub, name, email } = await hosted.verifier.verify(jwt);
     if (typeof sub !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sub)) throw new Error('Invalid identity.');
-    return { owner: ownerId(hosted.issuer, sub), url };
-  } catch {
-    authUnavailable(response, 401, 'Sign in to Agrippa and reload this page.');
+    const accountLabel = (typeof name === 'string' && name.trim().slice(0, 120))
+      || (typeof email === 'string' && email.trim().slice(0, 254)) || undefined;
+    return { owner: ownerId(hosted.issuer, sub), accountLabel };
+  } catch { return null; }
+}
+
+export async function hostedIdentity(hosted, request, response) {
+  const url = hostedRequest(hosted, request, response);
+  if (!url) return null;
+  const { method } = request;
+  const { pathname } = url;
+  if (isRead(method) && (publicPages.has(pathname) || isAsset(pathname))) {
+    await serveHostedAsset(hosted, method, pathname, response);
     return null;
   }
+  const identity = await verifiedIdentity(hosted, request.headers['x-amzn-oidc-data']);
+  if (method === 'GET' && pathname === '/auth/sign-in') {
+    const next = signInDestination(hosted, url.searchParams.get('next'));
+    redirect(response, identity ? next : '/login?' + new URLSearchParams({ error: 'sign-in', next }));
+    return null;
+  }
+  if (!identity) {
+    if (isRead(method) && !pathname.startsWith('/api/')) {
+      const next = signInDestination(hosted, pathname + url.search);
+      redirect(response, next === '/' ? '/login' : '/login?' + new URLSearchParams({ next }));
+    } else {
+      authUnavailable(response, 401, 'Sign in to Agrippa and reload this page.');
+    }
+    return null;
+  }
+  return { ...identity, url };
 }
 
 export function hostedRoute(method, path, atlassianEnabled = false, codingEnabled = false, publishEnabled = false) {
@@ -144,13 +187,10 @@ export function hostedRoute(method, path, atlassianEnabled = false, codingEnable
 }
 
 export async function serveHostedAsset(hosted, method, path, response) {
-  if (method !== 'GET' && method !== 'HEAD') return authUnavailable(response, 405, 'Method not allowed.');
+  if (!isRead(method)) return authUnavailable(response, 405, 'Method not allowed.');
   // Permit only Vite-generated assets and the routes served by the SPA.
-  const asset = /^\/assets\/[A-Za-z0-9_.-]+$/.test(path);
-  if (!asset && !['/', '/knowledge', '/planning', '/tickets', '/changes'].includes(path)) {
-    response.writeHead(303, { Location: '/', 'Cache-Control': 'no-store' }).end();
-    return;
-  }
+  const asset = isAsset(path);
+  if (!asset && !workspacePaths.has(path) && !publicPages.has(path)) return redirect(response, '/');
   const file = resolve(hosted.staticDir, asset ? '.' + path : 'index.html');
   try {
     const metadata = await stat(file);
