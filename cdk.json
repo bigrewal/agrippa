@@ -1,0 +1,73 @@
+{
+  "app": "python3 app.py",
+  "versionReporting": false,
+  "pathMetadata": false,
+  "context": {
+    "@aws-cdk/aws-apigateway:usagePlanKeyOrderInsensitiveId": true,
+    "@aws-cdk/core:stackRelativeExports": true,
+    "@aws-cdk/aws-rds:lowercaseDbIdentifier": true,
+    "@aws-cdk/aws-lambda:recognizeVersionProps": true,
+    "@aws-cdk/aws-cloudfront:defaultSecurityPolicyTLSv1.2_2021": true,
+    "@aws-cdk/core:target-partitions": [
+      "aws",
+      "aws-cn"
+    ],
+    "dev": {
+      "account": "",
+      "region": "us-east-1",
+      "root_id": "agrippa-dev",
+      "zone_name": "example.com",
+      "hosted_zone_id": "",
+      "certificate": "",
+      "allowed_ips": [
+        {
+          "ip": "203.0.113.0/24",
+          "description": "Example office network"
+        }
+      ],
+      "bedrock_models": [
+        {
+          "id": "us.anthropic.claude-sonnet-4-6"
+        }
+      ]
+    },
+    "dev-2": {
+      "account": "",
+      "region": "us-east-1",
+      "root_id": "agrippa-dev-2",
+      "zone_name": "example.com",
+      "hosted_zone_id": "",
+      "certificate": "",
+      "allowed_ips": [
+        {
+          "ip": "203.0.113.0/24",
+          "description": "Example office network"
+        }
+      ],
+      "bedrock_models": [
+        {
+          "id": "us.anthropic.claude-sonnet-4-6"
+        }
+      ]
+    },
+    "prod": {
+      "account": "",
+      "region": "us-east-1",
+      "root_id": "agrippa-prod",
+      "zone_name": "example.com",
+      "hosted_zone_id": "",
+      "certificate": "",
+      "allowed_ips": [
+        {
+          "ip": "203.0.113.0/24",
+          "description": "Example office network"
+        }
+      ],
+      "bedrock_models": [
+        {
+          "id": "us.anthropic.claude-sonnet-4-6"
+        }
+      ]
+    }
+  }
+}

@@ -1,18 +1,23 @@
 # Agrippa infrastructure
 
-The AWS dev CDK stack deploys Agrippa chat, Knowledge, Jira tickets and sprint planning. It serves the Vite frontend and streaming API from one Linux ARM64 ECS Fargate task. An HTTPS Application Load Balancer uses invite-only Cognito sign-in. The gateway verifies the ALB's signed claims and scopes chat history, uploads, source sections, and reviews to the authenticated account. Bedrock uses the task role. Encrypted EFS preserves state across task replacement.
+The CDK app uses Python. Run `cdk` from the repository root, where `cdk.json` and `app.py` live. The public `cdk.json` contains example settings for `dev`, `dev-2`, and `prod`. Put deployment-specific values in the ignored `cdk.local.json` or supply environment variables. Agrippa reads the selected account, Region, Route 53 zone, ACM certificate, IP allowlist, and first Bedrock model from that environment. Its hostname defaults to `<root_id>.<zone_name>`.
+
+The AWS dev CDK stack deploys Agrippa chat, Knowledge, Jira tickets and sprint planning. It serves the Vite frontend and streaming API from one Linux ARM64 ECS Fargate task. An HTTPS Application Load Balancer handles Cognito sign-in. The gateway verifies the ALB's signed claims and scopes chat history, uploads, source sections, and reviews to the authenticated account. Bedrock uses the task role. Encrypted EFS preserves state across task replacement.
 
 With the Atlassian secret, signed-in users can import Jira issues, run analytics, save sprint plans and publish reviewed changes. Knowledge also searches Jama and publishes reviewed requirements when the corresponding integration is configured. The optional AgentCore V2 worker supports hosted coding. The pilot serves one configured Bedrock chat model. If that model changes, earlier transcripts stay readable and users start new chats with the new model. The single gateway can pause during deployments. In-progress jobs may need a retry after a replacement.
 
 ## Prepare
 
-Use Node.js 22, Python 3, Git, Docker with Buildx, AWS CLI v2, and a commercial AWS account. Choose a hostname and an **issued ACM certificate** that covers it in the deployment region. Use a Cognito domain prefix available in that region. Choose a Bedrock inference profile supported by the Codex fork in that account and region. Its app role gets invocation permission on that profile and the destination model ARNs reported by AWS. [Bedrock inference profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)
+Use Node.js 22 or 24, Python 3.11 or newer, Git, Docker with Buildx, AWS CLI v2, and access to the selected AWS account. Verify the existing **issued ACM certificate** covers the Agrippa hostname. If it does not, override the certificate or choose another unused hostname in the zone. Choose a Bedrock inference profile supported by the Codex fork in that account and Region. The app role gets invocation permission on that profile and the destination model ARNs reported by AWS. [Bedrock inference profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)
 
 From the Agrippa repository root, build the release binary from the committed fork revision.
 
 ```sh
-npm --prefix infrastructure ci
-npm --prefix infrastructure test
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+npm install --global aws-cdk@2.1152.0
+python -m unittest discover -s infrastructure
 ./infrastructure/bin/build-codex.sh "$HOME/Documents/codex" dev/bedrock-claude
 ```
 
@@ -20,30 +25,22 @@ The build script archives the supplied fork revision and builds the Linux ARM64 
 
 ## Deploy
 
-Replace the sample settings with your account's profile, region, domain, certificate and inference profile.
+If you do not already have `cdk.local.json`, copy `cdk.json` to that name and fill in the chosen environment under `context`. Set `account`, `region`, `zone_name`, `certificate`, and the real access ranges in `allowed_ips`. Fill in `hosted_zone_id` if CDK should manage DNS. The local file overrides matching fields in the public example. Environment variables override those defaults, and explicit `-c` values take precedence. Keep credentials in Secrets Manager.
+
+Use a profile with access to the account configured for your target environment. The default is `dev`. Pass `-c deployment=dev-2` or `-c deployment=prod` when targeting one of those environments. Each gets a separate CloudFormation stack.
 
 ```sh
 export AWS_PROFILE=your-dev-profile
+export AGRIPPA_DEPLOYMENT=dev
 export AWS_REGION=us-east-1
-export AGRIPPA_DOMAIN=agrippa-dev.example.com
-export AGRIPPA_CERTIFICATE_ARN=arn:aws:acm:us-east-1:123456789012:certificate/your-certificate-id
-export AGRIPPA_COGNITO_PREFIX=your-unique-agrippa-dev-prefix
-export AGRIPPA_BEDROCK_MODEL=global.xai.grok-4.7
-
-# Optional. A public Route 53 zone in the deployment account.
-export AGRIPPA_ROUTE53_ZONE_ID=ZYOURZONEID
-
-# Optional. Restrict HTTPS and redirects to a corporate VPN range.
-# export AGRIPPA_INGRESS_CIDR=203.0.113.0/24
-
 AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-(cd infrastructure && npm run cdk -- bootstrap "aws://$AWS_ACCOUNT_ID/$AWS_REGION")
-./infrastructure/bin/dev-stack.sh synth
-./infrastructure/bin/dev-stack.sh diff
-./infrastructure/bin/dev-stack.sh deploy
+cdk bootstrap "aws://$AWS_ACCOUNT_ID/$AWS_REGION"
+cdk synth -c deployment=dev
+./infrastructure/bin/dev-stack.sh diff -c deployment=dev
+./infrastructure/bin/dev-stack.sh deploy -c deployment=dev
 ```
 
-For a model that can be invoked without an inference profile, supply its exact invocation ARN in `AGRIPPA_BEDROCK_RESOURCE_ARNS`. The variable also accepts a comma-separated list of exact ARNs. The script otherwise discovers the inference profile and its destination models. If you omit the Route 53 zone ID, create a CNAME for your pilot hostname pointing to the `LoadBalancerDns` stack output. Deployment outputs are written to `infrastructure/.build/dev-outputs.json`.
+`AGRIPPA_DOMAIN`, `AGRIPPA_CERTIFICATE_ARN`, `AGRIPPA_COGNITO_PREFIX`, and `AGRIPPA_BEDROCK_MODEL` override the defaults. `AGRIPPA_INGRESS_CIDR` accepts a comma-separated list of IPv4 ranges in place of the ISE allowlist. For a separate AWS account, set `AGRIPPA_AWS_ACCOUNT`, `AGRIPPA_AWS_REGION`, and the matching certificate and DNS settings. Pass `-c zoneId=` to manage DNS separately, then create a CNAME to the `LoadBalancerDns` output. To skip Bedrock discovery or use a directly invokable model, set `AGRIPPA_BEDROCK_RESOURCE_ARNS` to the exact invocation ARN or comma-separated ARNs. The helper verifies the certificate before diff and deploy and writes deployment outputs to `infrastructure/.build/dev-outputs.json`.
 
 ## Requirements integrations
 
@@ -145,29 +142,43 @@ For the AWS smoke test, import a disposable issue, run its initial implementatio
 4. Reopen the proposal and select **Plan this issue**. Add sprint dates, a team member and an estimate. Generate the schedule, reload it from **Sprint planning**, and confirm the saved assignment.
 5. In a second Agrippa account, confirm the imported proposal, saved plan, and first account's report are unavailable. Use a Jira account without access to the issue to verify that import and scheduling reject it.
 
+## Corporate sign-in
+
+To reuse a company's existing Cognito pool, set `cognito_userpool_arn` and `cognito_domain_prefix` under the chosen environment in `cdk.local.json`. Set `cognito_identity_provider` to the corporate provider's configured name, or set `cognito_ui_client_id` so CDK can discover the only external provider on an existing app client using `cognito-idp:DescribeUserPoolClient`. When more than one provider is available, set the provider explicitly. Agrippa creates a dedicated OAuth authorization-code client with the ALB callback at `https://<agrippa-hostname>/oauth2/idpresponse`. Users sign in from Agrippa's `/login` page and land back on the page they requested. [AWS ALB and Cognito setup](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html)
+
+Without a configured corporate pool, the stack defaults to a new invite-only Cognito pool. To configure corporate sign-in through the shell, set `AGRIPPA_SIGN_IN_MODE=corporate` and supply `AGRIPPA_CORPORATE_USER_POOL_ARN`, `AGRIPPA_CORPORATE_DOMAIN_PREFIX`, and `AGRIPPA_CORPORATE_IDENTITY_PROVIDER`. Set `AGRIPPA_SIGN_IN_MODE=cognito` to keep using a previously deployed Agrippa invite-only pool. Agrippa scopes saved data to the Cognito issuer and subject, so changing the pool changes which existing data a user can open.
+
+Sign-out clears the Agrippa session and returns through Cognito to the styled signed-out page. The Microsoft browser session follows the shared pool's single sign-out configuration. [Cognito sign-out](https://docs.aws.amazon.com/cognito/latest/developerguide/logout-endpoint.html)
+
 ## Verify
 
-Create an invited user. Cognito sends the initial sign-in instructions to the email address.
+Use an assigned Microsoft work account for an ISE deployment. For an invite-only deployment, create a user with `admin-create-user` so Cognito emails the initial sign-in instructions. Use `AgrippaDev2` or `AgrippaProd` for `STACK_NAME` if you deployed one of those environments.
 
 ```sh
-POOL_ID=$(python3 -c 'import json; print(json.load(open("infrastructure/.build/dev-outputs.json"))["AgrippaDev"]["UserPoolId"])')
+STACK_NAME=AgrippaDev
+stack_output() {
+  python3 -c 'import json,sys; print(json.load(open("infrastructure/.build/dev-outputs.json"))[sys.argv[1]][sys.argv[2]])' "$STACK_NAME" "$1"
+}
+POOL_ID=$(stack_output UserPoolId)
+AGRIPPA_URL=$(stack_output Url)
+# Only for the invite-only pool.
 PILOT_EMAIL=you@example.com
 aws cognito-idp admin-create-user --region "$AWS_REGION" --user-pool-id "$POOL_ID" \
   --username "$PILOT_EMAIL" --user-attributes "Name=email,Value=$PILOT_EMAIL" --desired-delivery-mediums EMAIL
-curl -sS -o /dev/null -w '%{http_code}\n' "https://$AGRIPPA_DOMAIN/"
-curl -sS -o /dev/null -w '%{http_code}\n' "https://$AGRIPPA_DOMAIN/api/agent/status"
+curl -sS -o /dev/null -w '%{http_code}\n' "$AGRIPPA_URL/"
+curl -sS -o /dev/null -w '%{http_code}\n' "$AGRIPPA_URL/api/agent/status"
 ```
 
-The signed-out browser route redirects to Cognito. The signed-out API should return HTTP 401. Then verify in the browser.
+The signed-out browser route redirects to Agrippa's `/login`. The sign-in button starts Cognito authentication. The signed-out API should return HTTP 401. Then verify in the browser.
 
-1. Sign in and ask a chat question. Check that the model shows Amazon Bedrock and streams a response.
+1. Open `/knowledge` while signed out. Continue with your work account and confirm you return to Knowledge. Open chat and check that Amazon Bedrock streams a response. Use the workspace menu to sign out, then confirm the signed-out page opens and the API returns HTTP 401 again.
 2. Under **Knowledge → Documents**, upload a small Markdown spec with a `shall` statement in its final section. Start an extraction under **Requirements**. Open the citation, verify that the quote matches the source, and save a review edit.
 3. Invite a second account and open it in a separate browser profile. Check that it has no access to the first account's chats, uploaded documents, or extraction reviews.
 4. Replace the dev task, then reopen the first account's chat and saved review. This briefly interrupts the dev service.
 
 ```sh
-CLUSTER=$(python3 -c 'import json; print(json.load(open("infrastructure/.build/dev-outputs.json"))["AgrippaDev"]["ClusterName"])')
-SERVICE=$(python3 -c 'import json; print(json.load(open("infrastructure/.build/dev-outputs.json"))["AgrippaDev"]["ServiceName"])')
+CLUSTER=$(stack_output ClusterName)
+SERVICE=$(stack_output ServiceName)
 aws ecs update-service --region "$AWS_REGION" --cluster "$CLUSTER" --service "$SERVICE" --force-new-deployment --query 'service.serviceName' --output text
 aws ecs wait services-stable --region "$AWS_REGION" --cluster "$CLUSTER" --services "$SERVICE"
 ```
@@ -175,7 +186,7 @@ aws ecs wait services-stable --region "$AWS_REGION" --cluster "$CLUSTER" --servi
 Read the service logs with the group from the stack outputs.
 
 ```sh
-LOG_GROUP=$(python3 -c 'import json; print(json.load(open("infrastructure/.build/dev-outputs.json"))["AgrippaDev"]["LogGroupName"])')
+LOG_GROUP=$(stack_output LogGroupName)
 aws logs tail "$LOG_GROUP" --region "$AWS_REGION" --since 15m
 ```
 

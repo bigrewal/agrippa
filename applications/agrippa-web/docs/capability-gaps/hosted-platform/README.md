@@ -1,6 +1,6 @@
 # Hosted identity, isolation and AWS deployment
 
-**Status.** The AWS dev stack runs authenticated chat and cited document extraction with one Fargate gateway and encrypted, retained EFS state. Knowledge can optionally use Jama search and traceability and publish reviewed requirements to Jama or Jira. Hosted coding and general-purpose connectors are still separate work. See the [deployment runbook](../../../../../infrastructure/README.md).
+**Status.** The root Python CDK app reads public examples and private deployment overrides. The AWS stack runs authenticated chat and cited document extraction with one Fargate gateway and encrypted, retained EFS state. AgentCore V2 provides optional hosted coding. Hosted Jira, Confluence, Jama, CodeSense, GitHub and approved MCP tools use their configured credentials and access grants. See the [deployment runbook](../../../../../infrastructure/README.md).
 
 ## ISE implementation
 
