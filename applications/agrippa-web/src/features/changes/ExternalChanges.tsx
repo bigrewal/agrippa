@@ -49,7 +49,7 @@ export function ExternalChanges({ requestedId, onSelect, onChat, onProject }: {
       {!!templates.length && <button className="domain-primary" onClick={() => setForm(true)}><Icon name="plus" /> New project</button>}
     </div>
     <div className="domain-tabs" aria-label="Change views">
-      <button aria-pressed={!history} onClick={() => setHistory(false)}>Needs review</button>
+      <button data-tour="changes" aria-pressed={!history} onClick={() => setHistory(false)}>Needs review</button>
       <button aria-pressed={history} onClick={() => setHistory(true)}>All changes</button>
     </div>
     {error && !selected && <p className="domain-error" role="alert">{error}</p>}

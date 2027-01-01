@@ -24,6 +24,7 @@ export function useAgentSession() {
   const [interactions, setInteractions] = useState<(AgentInteraction & { runId: string })[]>([]);
   const [responding, setResponding] = useState(false);
   const [recent, setRecent] = useState<SavedChatSummary[]>([]);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activity, setActivity] = useState('');
   const [error, setError] = useState('');
@@ -43,7 +44,10 @@ export function useAgentSession() {
   function refreshRecent() {
     const revision = ++recentRevision.current;
     return listAgentSessions().then(chats => {
-      if (revision === recentRevision.current) setRecent(chats);
+      if (revision === recentRevision.current) {
+        setRecent(chats);
+        setHistoryLoaded(true);
+      }
       return chats;
     }).catch(() => {
       return undefined;
@@ -418,7 +422,7 @@ export function useAgentSession() {
     if (agent) setError('');
   }
 
-  return { agent, model, homeModelId, effort, chooseModel, setEffort, mode, worker, repositoryLabel, repositoryPath, setRepositoryPath, branch, setBranch, github, setGithub, proposal, jiraWork, repositories, setRepositories, publication, setPublication, prepareRepository, validating, messages, recent, selectedId, openChat, activity, error, running, activeRunId: activeRun.current?.requestId, interactions, responding, respond, stopping, steering, send, steer, stop, reset, renameChat, deleteChat, currentGoal, clearGoal, resumeGoal, externalChanges };
+  return { agent, model, homeModelId, effort, chooseModel, setEffort, mode, worker, repositoryLabel, repositoryPath, setRepositoryPath, branch, setBranch, github, setGithub, proposal, jiraWork, repositories, setRepositories, publication, setPublication, prepareRepository, validating, messages, recent, historyLoaded, selectedId, openChat, activity, error, running, activeRunId: activeRun.current?.requestId, interactions, responding, respond, stopping, steering, send, steer, stop, reset, renameChat, deleteChat, currentGoal, clearGoal, resumeGoal, externalChanges };
 }
 
 function interactionText(event: Extract<import('../../api/agent').AgentEvent, { type: 'interaction_resolved' }>): string {

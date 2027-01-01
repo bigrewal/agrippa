@@ -8,8 +8,7 @@ const Workspace = lazy(async () => {
 });
 
 export const router = createBrowserRouter([
-  { path: '/', Component: Workspace },
   { path: '/login', Component: Login },
   { path: '/signed-out', Component: Login },
-  { path: '/:section', Component: Workspace },
+  { path: '/:section?', Component: Workspace },
 ]);

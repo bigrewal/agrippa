@@ -2,6 +2,7 @@ const paths: Record<string, string> = {plus:'<path d="M12 5v14M5 12h14"/>',panel
 
 paths.file = '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6"/>';
 paths.paperclip = '<path d="m8 13 6.5-6.5a2.1 2.1 0 0 1 3 3l-8 8a4 4 0 0 1-5.7-5.7l8-8a6 6 0 0 1 8.5 8.5l-8 8"/>';
+paths.help = '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.7 2.2c-.8.4-1.2.9-1.2 1.8m0 3h.01"/>';
 
 export function Icon({ name }: { name: string }) {
   return <svg className="icon" viewBox="0 0 24 24" aria-hidden="true" dangerouslySetInnerHTML={{ __html: paths[name] ?? '' }} />;

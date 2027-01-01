@@ -18,6 +18,7 @@ import { JiraDraftCard, JiraReview, JiraTicketsPage } from '../features/jira/Jir
 import { SprintPlanning } from '../features/planning/SprintPlanning';
 import { Knowledge } from '../features/knowledge/Knowledge';
 import { ExternalChanges } from '../features/changes/ExternalChanges';
+import { WorkspaceTour } from '../features/onboarding/WorkspaceTour';
 
 const navigation = [
   { path: '/', icon: 'chat', label: 'New chat' },
@@ -460,6 +461,9 @@ export function Workspace() {
       <header className="header"><div className="row"><button className="iconbtn mobile-toggle" aria-label="Open sidebar" onClick={() => setSidebar(!sidebar)}><Icon name="panel" /></button><span className="header-title">{page ? page[0] : messages.length ? 'Agent session' : ''}</span></div><div className="header-actions">
         {!section && session.jiraWork && !session.proposal && <a className="domain-secondary proposal-chat-link" href={session.jiraWork.url} target="_blank" rel="noreferrer"><Icon name="ticket" /> {session.jiraWork.key} ↗</a>}
         {!section && session.proposal && <button className="domain-secondary proposal-chat-link" onClick={() => visit(`/tickets?proposal=${session.proposal!.id}`)}><Icon name="ticket" /> {session.proposal.key}</button>}
+        <WorkspaceTour hosted={hosted} codingAvailable={agent?.codingWorker === 'agentcore'}
+          ready={!!agent && session.historyLoaded}
+          firstVisit={!section && !text && !running && !session.recent.length} />
         <span className="preview">Preview</span>
       </div></header>
       {section && !page ? <div className="view"><h1>Page not found</h1><button onClick={() => visit('/')}>Go to new chat</button></div> : section === 'changes' && hosted ? <ExternalChanges

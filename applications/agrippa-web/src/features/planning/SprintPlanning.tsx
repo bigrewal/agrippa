@@ -6,6 +6,8 @@ import {
 } from '../../api/planning';
 import { ScheduleResults } from './ScheduleResults';
 import { RosterControls } from './RosterControls';
+import { FeatureGuide } from '../onboarding/FeatureGuide';
+import { sprintGuide } from '../onboarding/featureGuides';
 
 const emptyPlan: PlanningInput = { name: '', start: '', end: '', hoursPerDay: 8, issues: [], members: [], dependencies: [] };
 type Tab = 'Work' | 'Team' | 'Dependencies' | 'Schedule';
@@ -51,8 +53,9 @@ export function SprintPlanning({ hosted, issueKey, jiraConnectionAvailable, onCo
       <div><h1>Sprint planning</h1><p>Plan Jira work around team capacity and dependencies.</p></div>
       {editor
         ? <button className="domain-secondary" onClick={() => { setEditor(null); if (initialIssue) onClearIssue(); }}>All plans</button>
-        : <button className="domain-primary" onClick={() => setEditor('new')}><Icon name="plus" /> New plan</button>}
+        : <button className="domain-primary" data-tour="planning" onClick={() => setEditor('new')}><Icon name="plus" /> New plan</button>}
     </div>
+    <FeatureGuide items={sprintGuide(hosted)} />
     {hosted && plans && !jira && <div className="jira-config-note">
       {jiraConnectionAvailable ? 'Connect Jira to find issues and generate a schedule.' : 'Ask your workspace administrator to configure the Atlassian connection.'}
       {jiraConnectionAvailable && <button className="domain-secondary" onClick={onConnectJira}>Connect Jira</button>}

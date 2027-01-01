@@ -5,6 +5,8 @@ import { JiraImport } from './JiraImport';
 import type { Proposal } from '../../api/proposals';
 import { JiraAnalytics } from './JiraAnalytics';
 import { TicketLifecycle } from './TicketLifecycle';
+import { FeatureGuide } from '../onboarding/FeatureGuide';
+import { ticketGuide } from '../onboarding/featureGuides';
 
 export function JiraDraftCard({ drafts, onOpen }: { drafts: JiraDraft[]; onOpen: (draft: JiraDraft) => void }) {
   if (!drafts.length) return null;
@@ -94,14 +96,16 @@ export function JiraTicketsPage({ jira, loading, onOpen, proposalId, onOpenImple
   const [filter, setFilter] = useState<'All' | 'Drafts' | 'Created'>('All');
   const [search, setSearch] = useState('');
   const drafts = jira?.drafts.filter(draft => (filter === 'All' || (filter === 'Created' ? !!draft.issue : !draft.issue)) && `${draft.summary} ${draft.projectKey} ${draft.issue?.key ?? ''}`.toLowerCase().includes(search.toLowerCase())) ?? [];
-  return <div className="domain-view jira-view"><div className="domain-heading"><div><h1>Tickets</h1><p>{view === 'My tickets' ? 'View the Jira issues assigned to you and open their coding sessions.' : cloudCoding ? 'Import Jira issues, approve scopes, and review code changes.' : hosted ? 'Import Jira issues and review sprint analytics.' : 'Review work drafted by Agrippa and bring in existing Jira issues.'}</p></div>{view !== 'Analytics' && <button className="domain-secondary" disabled={hosted && !jira?.configured} onClick={() => setImporting(true)}><Icon name="plus" /> Import from Jira</button>}</div>
+  return <div className="domain-view jira-view"><div className="domain-heading"><div><h1>Tickets</h1><p>Find, draft, and review Jira work.</p></div>{view !== 'Analytics' && <button className="domain-secondary" disabled={hosted && !jira?.configured} onClick={() => setImporting(true)}><Icon name="plus" /> Import from Jira</button>}</div>
+    <FeatureGuide items={ticketGuide(hosted, cloudCoding)} />
     {hosted && jira && !jira.configured && <div className="jira-config-note">
       {jira.connectionAvailable ? 'Connect Jira to see your assigned issues.' : 'Ask your workspace administrator to configure the Atlassian connection.'}
       {jira.connectionAvailable && <button className="domain-secondary" onClick={onConnectJira}>Connect Jira</button>}
     </div>}
     <div className="domain-tabs" aria-label="Ticket views">
       {(['My tickets', 'Jira drafts', 'Proposals', 'Analytics'] as const).filter(item => hosted || item !== 'My tickets')
-        .map(item => <button key={item} aria-pressed={view === item} onClick={() => setView(item)}>{item}</button>)}
+        .map(item => <button key={item} data-tour={item === (hosted ? 'My tickets' : 'Jira drafts') ? 'tickets' : undefined}
+          aria-pressed={view === item} onClick={() => setView(item)}>{item}</button>)}
     </div>
     {view === 'My tickets' && <AssignedJiraTickets configured={!!jira?.configured} loading={loading} cloudCoding={cloudCoding} onOpen={onOpenImplementation} />}
     <div hidden={view !== 'Proposals'}><TicketLifecycle active={view === 'Proposals'} imported={imported} selectedId={proposalId} onOpenImplementation={onOpenImplementation} hosted={hosted} cloudCoding={cloudCoding} jiraWritable={!!jira?.writable} onPlanIssue={onPlanIssue} /></div>

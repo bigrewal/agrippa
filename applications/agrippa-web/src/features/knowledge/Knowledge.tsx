@@ -8,6 +8,8 @@ import { DocumentRequirements, ExtractionForm } from './DocumentRequirements';
 import { JamaSource } from './JamaSource';
 import { getRequirementsIntegrations, getExtraction, listDocuments, listExtractions, retryExtraction, type Extraction, type ExtractionSummary, type KnowledgeDocument, type RequirementsIntegrations } from '../../api/knowledge';
 import { AtlassianConnection, getAtlassianConnection, type Connection } from './AtlassianConnection';
+import { FeatureGuide } from '../onboarding/FeatureGuide';
+import { knowledgeGuide } from '../onboarding/featureGuides';
 
 const sources = [
   { name: 'Confluence', icon: 'book', description: 'Find pages and bring documentation into your work.' },
@@ -149,8 +151,10 @@ export function Knowledge({ hosted = false }: { hosted?: boolean }) {
   const [query, setQuery] = useState('');
   const visible = sources.filter(source => (!hosted || source.name === 'Documents' || (source.name === 'Jama Connect' && integrations?.jama) ||
     (source.name === 'Confluence' && integrations?.jira)) && `${source.name} ${source.description} ${source.name === 'Confluence' ? 'Atlassian Jira' : ''}`.toLowerCase().includes(query.toLowerCase()));
-  return <div className="domain-view"><div className="domain-heading"><div><h1>Knowledge</h1><p>Bring your team’s code, documents and requirements together.</p></div>{tab === 'Requirements' && <button className="domain-primary" onClick={() => newExtraction()} disabled={!documentsReady}><Icon name="plus" /> New extraction</button>}</div>
-    <div className="domain-tabs knowledge-tabs" role="tablist" aria-label="Knowledge sections">{(['Sources', 'Requirements'] as const).map(item => <button key={item} role="tab" aria-selected={tab === item} onClick={() => setTab(item)}>{item}</button>)}</div>
+  return <div className="domain-view"><div className="domain-heading"><div><h1>Knowledge</h1><p>Manage sources for chat and extract requirements from documents.</p></div>{tab === 'Requirements' && <button className="domain-primary" onClick={() => newExtraction()} disabled={!documentsReady}><Icon name="plus" /> New extraction</button>}</div>
+    <FeatureGuide items={knowledgeGuide(hosted)} />
+    <div className="domain-tabs knowledge-tabs" role="tablist" aria-label="Knowledge sections">{(['Sources', 'Requirements'] as const).map(item => <button key={item} data-tour={item === 'Sources' ? 'knowledge' : undefined}
+      role="tab" aria-selected={tab === item} onClick={() => setTab(item)}>{item}</button>)}</div>
     {knowledgeError && <p role="alert" className="domain-error">{knowledgeError} {!documentsReady && <button className="domain-secondary" onClick={() => { setKnowledgeError(''); setLoadDocuments(n => n + 1); }}>Retry</button>}</p>}
     {tab === 'Sources' ? <><div className="domain-panel-heading knowledge-heading"><div><h2>Sources</h2><p>Choose where Agrippa can find context for your work.</p></div><div className="ticket-search"><Icon name="search" /><input aria-label="Filter sources" placeholder="Filter sources" value={query} onChange={event => setQuery(event.target.value)} /></div></div>
       <div className="source-grid">{visible.map(source => <button className="source-card" key={source.name} onClick={() => setSelected(source)} disabled={source.name === 'Documents' && !documentsReady}><span className="source-card-icon"><Icon name={source.icon} /></span><span className="source-card-title">{hosted && source.name === 'Confluence' ? 'Atlassian' : source.name} <small>{sourceStatus(source)}</small></span><span className="source-card-description">{hosted && source.name === 'Confluence' ? 'Connect your Jira account for reviewed publishing.' : source.description}</span><span className="source-card-action">{source.name === 'Jama Connect' && integrations?.jama ? 'Search requirements' : 'View details'} <span>›</span></span></button>)}</div>{!visible.length && <div className="planning-empty">No matching sources.</div>}

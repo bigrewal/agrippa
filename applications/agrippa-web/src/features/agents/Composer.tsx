@@ -299,6 +299,7 @@ export function Composer({
           <textarea
             ref={textRef}
             id={inline ? undefined : 'prompt'}
+            data-tour={inline ? undefined : 'message'}
             aria-label={inline ? 'Edit message' : 'Message Agrippa'}
             autoFocus={inline}
             rows={inline ? 1 : undefined}
@@ -334,7 +335,7 @@ export function Composer({
       {!inline && imageError && <p className="composer-image-error" role="alert">{imageError}</p>}
       <div className="controls">
         {!inline && <div className="context-picker" ref={contextRef}>
-          <button type="button" className="circle" aria-label="Add context and tools" aria-expanded={contextOpen || !!mention} onClick={() => { setMention(null); setSkillMention(null); setContextPage('main'); setContextOpen(!contextOpen); }}><Icon name="plus" /></button>
+          <button type="button" className="circle" data-tour="context" aria-label="Add context and tools" aria-expanded={contextOpen || !!mention} onClick={() => { setMention(null); setSkillMention(null); setContextPage('main'); setContextOpen(!contextOpen); }}><Icon name="plus" /></button>
           {(contextOpen || mention) && <div ref={contextMenuRef} className={`context-menu${contextAbove ? ' context-menu-above' : ''}`} role="listbox" aria-label="Context and tools">
             {contextPage === 'mcp' && !mention ? <>
               <div className="mcp-header"><button type="button" onClick={() => setContextPage('main')}>← <span>Connections</span></button><button type="button" disabled={running} onClick={onMcpRefresh}>Refresh</button></div>
